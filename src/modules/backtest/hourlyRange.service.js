@@ -66,6 +66,7 @@ const FIXED_RULES = {
   touchBuffer: 0,         // NIFTY within this many points of a line counts as touching it
   includeCandles: false,  // return the day's NIFTY candles of the entry timeframe
   slKeepsLine: false,     // custom: after an SL the SL line stays armed (no fresh touch needed)
+  rangeMode: "HIGH_LOW",  // "HIGH_LOW": hour's high / low; "OPEN_CLOSE": hour's open / close (upper = the larger of the two)
 };
 const STRIKE_STEP = 50;
 
@@ -134,6 +135,18 @@ class HourlyRangeDaySim {
       .filter(Boolean);
     if (!bars.length) {
       this.log("RANGE", `C${cycle.k} has no NIFTY data for ${cycle.rangeStart}-${cycle.readyAt}, skipped`);
+      return;
+    }
+    if (this.rules.rangeMode === "OPEN_CLOSE") {
+      // the hour's open (first bar's open) and close (last bar's close); the larger is the upper line
+      cycle.open = round(bars[0][0]);
+      cycle.close = round(bars[bars.length - 1][3]);
+      cycle.high = Math.max(cycle.open, cycle.close);
+      cycle.low = Math.min(cycle.open, cycle.close);
+      cycle.ready = true;
+      this.log("RANGE", `C${cycle.k} ${cycle.rangeStart}-${cycle.readyAt} Open ${cycle.open} / Close ${cycle.close} -> Upper ${cycle.high} / Lower ${cycle.low}`, {
+        cycle: cycle.k, open: cycle.open, close: cycle.close, high: cycle.high, low: cycle.low,
+      });
       return;
     }
     cycle.high = round(Math.max(...bars.map((b) => b[1])));
@@ -455,14 +468,17 @@ class HourlyRangeDaySim {
     const levels = [];
     for (const c of this.cycles) {
       if (c.high === null) continue;
-      levels.push({ name: `C${c.k} High ${c.high}`, value: c.high, color: "#2f9e44", dash: "6 4", from: c.rangeStart, to: c.windowEnd });
-      levels.push({ name: `C${c.k} Low ${c.low}`, value: c.low, color: "#e03131", dash: "6 4", from: c.rangeStart, to: c.windowEnd });
+      const [hn, ln] = this.rules.rangeMode === "OPEN_CLOSE" ? ["Upper", "Lower"] : ["High", "Low"];
+      levels.push({ name: `C${c.k} ${hn} ${c.high}`, value: c.high, color: "#2f9e44", dash: "6 4", from: c.rangeStart, to: c.windowEnd });
+      levels.push({ name: `C${c.k} ${ln} ${c.low}`, value: c.low, color: "#e03131", dash: "6 4", from: c.rangeStart, to: c.windowEnd });
     }
     return [
       {
         id: "index",
-        title: `NIFTY ${tf}-min · hourly High / Low`,
-        subtitle: "dashed lines = each hourly range, traded in the next hour",
+        title: this.rules.rangeMode === "OPEN_CLOSE" ? `NIFTY ${tf}-min · hourly Open / Close` : `NIFTY ${tf}-min · hourly High / Low`,
+        subtitle: this.rules.rangeMode === "OPEN_CLOSE"
+          ? "dashed lines = each hour's open and close (upper / lower), traded in the next hour"
+          : "dashed lines = each hourly range, traded in the next hour",
         tf,
         candles: cleanCandles(candles),
         lines: [],
@@ -480,6 +496,7 @@ class HourlyRangeDaySim {
       window: [c.readyAt, c.windowEnd],
       high: c.high,
       low: c.low,
+      ...(this.rules.rangeMode === "OPEN_CLOSE" ? { open: c.open ?? null, close: c.close ?? null } : {}),
       entries: c.entries,
       pnl: round(c.pnl),
       stoppedBy: c.stoppedBy,
@@ -568,6 +585,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
         lots: LOTS,
         cycles: CYCLE_DEFS.map((c) => ({ cycle: c.k, range: [c.rangeStart, c.readyAt], window: [c.readyAt, c.windowEnd] })),
         candleMinutes,
+        rangeMode: rules.rangeMode,
         confirmation: `avg = (O+H+L+C)/4 of the ${candleMinutes}-min NIFTY candle: CE line < avg < close, PE close < avg < line`,
         strike: `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
         stopLoss: `${candleMinutes}-min NIFTY close back through the entry line`,
@@ -784,6 +802,7 @@ function customRules(raw = {}) {
     touchBuffer,
     slKeepsLine: true,
     includeCandles: true,
+    rangeMode: "HIGH_LOW",
   };
 }
 
@@ -795,3 +814,7 @@ export const validateCustomOptions = (options) => {
 // custom: 1 / 3 / 5-min candles, optional day / cycle SL and profit, no entry limit, other-line exit
 export const runNiftyHourlyRangeTouchCustomBacktest = (input) =>
   runHourlyRangeTouch(input, { strategy: "nifty_hourly_range_touch_custom", rules: customRules(input.options) });
+
+// same as custom, but the hourly range is the hour's OPEN and CLOSE (upper = larger, lower = smaller) instead of High / Low
+export const runNiftyHourlyOpenCloseTouchBacktest = (input) =>
+  runHourlyRangeTouch(input, { strategy: "nifty_hourly_open_close_touch", rules: { ...customRules(input.options), rangeMode: "OPEN_CLOSE" } });

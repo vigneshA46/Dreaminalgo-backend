@@ -1,5 +1,5 @@
 import express from "express";
-import { pivotOptionBuyingCum, niftyOptionPivotBuffer, niftyOptionPivotFixedTarget, niftyOptionLevelBreakout, niftyHourlyRangeTouch, niftyHourlyRangeTouch1m, niftyHourlyRangeTouchCustom, niftyBearishBreakoutOptionBuying, niftyHullMaOptionBuying, niftyEmaCrossoverRetest, niftyEmaSupertrend, niftyEmaSupertrendRejection, niftySupertrendEmaBuying1min, startSupertrendEma1minJob, startPivotCumJob, niftySdFibBuyAboveSt, startSdFibJob, startLevelBreakoutJob, startHourlyCustomJob, startHullMaJob, startEmaRetestJob, startEmaSupertrendJob, startEmaRejectionJob, getBacktestJob, getBacktestJobCharts, cancelBacktestJob } from "./backtest.controller.js";
+import { pivotOptionBuyingCum, niftyOptionPivotBuffer, niftyOptionPivotFixedTarget, niftyOptionLevelBreakout, niftyHourlyRangeTouch, niftyHourlyRangeTouch1m, niftyHourlyRangeTouchCustom, niftyHourlyOpenCloseTouch, startHourlyOpenCloseJob, niftyBearishBreakoutOptionBuying, niftyHullMaOptionBuying, niftyEmaCrossoverRetest, niftyEmaSupertrend, niftyEmaSupertrendRejection, niftySupertrendEmaBuying1min, startSupertrendEma1minJob, startPivotCumJob, niftySdFibBuyAboveSt, startSdFibJob, startLevelBreakoutJob, startHourlyCustomJob, startHullMaJob, startEmaRetestJob, startEmaSupertrendJob, startEmaRejectionJob, getBacktestJob, getBacktestJobCharts, cancelBacktestJob } from "./backtest.controller.js";
 
 const router = express.Router();
 
@@ -11,6 +11,7 @@ router.post("/nifty_option_level_breakout", niftyOptionLevelBreakout);
 router.post("/nifty_hourly_range_touch", niftyHourlyRangeTouch);
 router.post("/nifty_hourly_range_touch_1m", niftyHourlyRangeTouch1m);
 router.post("/nifty_hourly_range_touch_custom", niftyHourlyRangeTouchCustom);
+router.post("/nifty_hourly_open_close_touch", niftyHourlyOpenCloseTouch);
 router.post("/nifty_bearish_breakout_option_buying", niftyBearishBreakoutOptionBuying);
 router.post("/nifty_hull_ma_option_buying", niftyHullMaOptionBuying);
 router.post("/nifty_ema_crossover_retest_option_buying", niftyEmaCrossoverRetest);
@@ -21,6 +22,7 @@ router.post("/nifty_sd_fib_buy_above_st", niftySdFibBuyAboveSt);
 
 // BACKGROUND RANGE RUN (custom hourly strategy): start -> poll -> (cancel)
 router.post("/nifty_hourly_range_touch_custom/start", startHourlyCustomJob);
+router.post("/nifty_hourly_open_close_touch/start", startHourlyOpenCloseJob);
 router.post("/nifty_hull_ma_option_buying/start", startHullMaJob);
 router.post("/nifty_ema_crossover_retest_option_buying/start", startEmaRetestJob);
 router.post("/nifty_ema_supertrend_option_buying/start", startEmaSupertrendJob);

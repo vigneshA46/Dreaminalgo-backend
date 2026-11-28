@@ -68,6 +68,9 @@ export const niftyHourlyRangeTouch1m = runBacktest(hourlyRangeService.runNiftyHo
 // POST /api/backtest/nifty_hourly_range_touch_custom   body adds: options { timeframe, daySl, cycleSl, dayProfit, cycleProfit }
 export const niftyHourlyRangeTouchCustom = runBacktest(hourlyRangeService.runNiftyHourlyRangeTouchCustomBacktest);
 
+// POST /api/backtest/nifty_hourly_open_close_touch   same body as the custom hourly strategy
+export const niftyHourlyOpenCloseTouch = runBacktest(hourlyRangeService.runNiftyHourlyOpenCloseTouchBacktest);
+
 // POST /api/backtest/nifty_bearish_breakout_option_buying
 export const niftyBearishBreakoutOptionBuying = runBacktest(bearishBreakoutService.runNiftyBearishBreakoutOptionBuyingBacktest);
 
@@ -97,6 +100,7 @@ const RANGE_JOBS = {
   nifty_sd_fib_buy_above_st: { run: sdFibService.runNiftySdFibBuyAboveStBacktest, validate: sdFibService.validateSdFibOptions },
   pivot_option_buying_cum: { run: pivotCumService.runPivotOptionBuyingCumRangeBacktest, validate: pivotCumService.validateCumOptions },
   nifty_hourly_range_touch_custom: { run: hourlyRangeService.runNiftyHourlyRangeTouchCustomBacktest, validate: hourlyRangeService.validateCustomOptions },
+  nifty_hourly_open_close_touch: { run: hourlyRangeService.runNiftyHourlyOpenCloseTouchBacktest, validate: hourlyRangeService.validateCustomOptions },
   nifty_hull_ma_option_buying: { run: hullMaService.runNiftyHullMaOptionBuyingBacktest, validate: hullMaService.validateHullOptions },
   nifty_ema_crossover_retest_option_buying: { run: emaRetestService.runNiftyEmaCrossoverRetestBacktest, validate: emaRetestService.validateEmaOptions },
   nifty_ema_supertrend_option_buying: { run: emaSupertrendService.runNiftyEmaSupertrendBacktest, validate: emaSupertrendService.validateEmaStOptions },
@@ -123,6 +127,9 @@ const startRangeJob = (key) => (req, res) => {
 
 // POST /api/backtest/nifty_hourly_range_touch_custom/start   same body as the plain run -> { jobId }
 export const startHourlyCustomJob = startRangeJob("nifty_hourly_range_touch_custom");
+
+// POST /api/backtest/nifty_hourly_open_close_touch/start
+export const startHourlyOpenCloseJob = startRangeJob("nifty_hourly_open_close_touch");
 
 // POST /api/backtest/nifty_hull_ma_option_buying/start
 export const startHullMaJob = startRangeJob("nifty_hull_ma_option_buying");

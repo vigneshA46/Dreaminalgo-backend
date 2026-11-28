@@ -109,6 +109,7 @@ const RANGE_VALIDATORS = {
   nifty_sd_fib_buy_above_st: validateSdFibOptions,
   pivot_option_buying_cum: validateCumOptions,
   nifty_hourly_range_touch_custom: validateCustomOptions,
+  nifty_hourly_open_close_touch: validateCustomOptions,
   nifty_hull_ma_option_buying: validateHullOptions,
   nifty_ema_crossover_retest_option_buying: validateEmaOptions,
   nifty_ema_supertrend_option_buying: validateEmaStOptions,

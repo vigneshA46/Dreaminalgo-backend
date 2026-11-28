@@ -19,6 +19,7 @@ import {
   runNiftyHourlyRangeTouchBacktest,
   runNiftyHourlyRangeTouch1mBacktest,
   runNiftyHourlyRangeTouchCustomBacktest,
+  runNiftyHourlyOpenCloseTouchBacktest,
 } from "./hourlyRange.service.js";
 
 export const BACKTEST_STRATEGIES = {
@@ -70,6 +71,13 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY hourly High / Low touch strategy with your settings: 1 / 3 / 5-min candles, strike (default ITM2), day / cycle SL and profit, per-trade profit. " +
       "Exits on a candle close back through the entry line or when NIFTY touches the cycle's other line. A touch stays valid until an entry uses it; after a stop loss the same line stays armed, after a target a fresh touch is needed. No entry limit.",
     run: runNiftyHourlyRangeTouchCustomBacktest,
+  },
+  nifty_hourly_open_close_touch: {
+    title: "nifty_hourly_open_close_touch",
+    description:
+      "Same as nifty_hourly_range_touch_custom, but each hour's range is its OPEN and CLOSE (upper = larger, lower = smaller) instead of High / Low. " +
+      "Touch a line, candle close beyond it with line < avg < close → CE / PE; settings for timeframe, strike, day / cycle SL and profit, trade profit.",
+    run: runNiftyHourlyOpenCloseTouchBacktest,
   },
   nifty_bearish_breakout_option_buying: {
     title: "nifty_bearish_breakout_option_buying",
