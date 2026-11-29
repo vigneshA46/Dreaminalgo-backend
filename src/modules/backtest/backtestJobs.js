@@ -10,6 +10,7 @@
 
 import { randomUUID } from "crypto";
 import { BacktestError } from "./backtest.service.js";
+import { withAnalytics } from "./analytics.js";
 
 const KEEP_MS = 2 * 60 * 60 * 1000;
 const MAX_RUNNING = 4;
@@ -62,6 +63,7 @@ export function startJob({ owner, key, input, run }) {
   Promise.resolve()
     .then(() => run(jobInput))
     .then((result) => {
+      withAnalytics(result); // the run's analysis block (only when the run has enough trading days)
       job.result = result;
       job.status = result.cancelled ? "stopped" : "done";
     })

@@ -13,6 +13,7 @@ import * as pivotCumService from "./pivotCumulative.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
 import { startJob, getJob, cancelJob, getJobCharts } from "./backtestJobs.js";
 import { assertCloudflareRange, cloudflareRange } from "./cloudflareData.js";
+import { withAnalytics } from "./analytics.js";
 
 // GET /api/backtest/cloudflare-range -> { from, to } the dates the Cloudflare data covers
 export const cloudflareRangeHandler = async (req, res) => {
@@ -38,7 +39,7 @@ const runBacktest = (runner) => async (req, res) => {
   }
 
   try {
-    const result = await runner(input);
+    const result = withAnalytics(await runner(input));
     res.status(result.success ? 200 : 502).json(
       result.success ? result : { ...result, message: "Backtest failed for every trading day — see errors / logs" }
     );

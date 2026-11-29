@@ -10,6 +10,7 @@ import { randomUUID } from "crypto";
 import pool from "../../config/db.js";
 import { BacktestError } from "../backtest/backtest.service.js";
 import { summarize } from "../backtest/backtestRunner.js";
+import { withAnalytics } from "../backtest/analytics.js";
 
 const LOTSIZE = 65;
 // per-day fields that are big or stored elsewhere: candles, event timeline, tables rendered only on a single-day run
@@ -219,7 +220,7 @@ export async function readSaved({ key, from, to }) {
     analysis = [...sum.head, ...sum.tail.filter((x) => !x.startsWith("Best pivot"))];
   }
   const settings = days.length ? days[days.length - 1].saved.settings : null;
-  return {
+  return withAnalytics({
     success: true,
     strategy: key,
     params: { lotSize: LOTSIZE, lots: 1, candleMinutes: settings?.candleMinutes },
@@ -230,5 +231,5 @@ export async function readSaved({ key, from, to }) {
     logs: [],
     meta: {},
     savedDays: days.length,
-  };
+  });
 }
