@@ -1,5 +1,7 @@
 /**
- * BACKTEST ANALYTICS (phase 1): scorecard, equity and drawdown, where it wins and loses, reliability, data flags.
+ * BACKTEST ANALYTICS: scorecard, equity and drawdown, where it wins and loses, reliability, data flags (phase 1) and,
+ * when the run recorded per-trade detail (enrich.js), trade anatomy, profit left on the table, market regime and
+ * day risk (phase 2).
  *
  * A pure function of a finished run: buildAnalytics(result) reads result.days (status "ok" days with their trades)
  * and returns one JSON block that is added to the run as result.analytics. No strategy is re-run and no setting is
@@ -97,6 +99,256 @@ const dayLimit = (d) => {
   if (!reason || /^TIME EXIT/i.test(reason) || reason === "-") return null;
   if (!/MTM|DAY MAX|DAY (SL|TARGET)/i.test(reason)) return null;
   return /\bSL\b|LOSS|MTM\s*-/i.test(reason) ? "loss" : "profit";
+};
+
+const median = (a) => {
+  if (!a.length) return null;
+  const s = [...a].sort((x, y) => x - y);
+  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+};
+
+const histogramOf = (values, bins = 16) => {
+  if (!values.length) return [];
+  const mn = Math.min(...values);
+  const mx = Math.max(...values);
+  const step = niceStep(mx - mn, bins);
+  const lo = Math.floor(mn / step) * step;
+  const out = [];
+  for (let a = lo; a <= mx; a += step) out.push({ from: a, to: a + step, count: 0 });
+  for (const v of values) out[Math.min(Math.floor((v - lo) / step), out.length - 1)].count += 1;
+  return out;
+};
+
+const isStop = (t) => /SL|STOP/i.test(String(t.exitType || ""));
+
+/** the day's metrics for the regime view, from day.mkt (NIFTY open / high / low / close) */
+const regimeMetrics = (days) => {
+  const rows = days.map((d, i) => {
+    const m = d.mkt;
+    if (!m || !(m.o > 0) || !(m.h > m.l)) return null;
+    let prev = null;
+    for (let j = i - 1; j >= 0 && j >= i - 1; j--) {
+      const gap = (Date.parse(`${d.date}T00:00:00Z`) - Date.parse(`${days[j].date}T00:00:00Z`)) / 86400000;
+      if (days[j].mkt && gap <= 4) prev = days[j].mkt;
+    }
+    return {
+      d,
+      range: (100 * (m.h - m.l)) / m.o,
+      trend: Math.abs(m.c - m.o) / (m.h - m.l),
+      gap: prev ? (100 * (m.o - prev.c)) / prev.c : null,
+      prevRange: prev ? (100 * (prev.h - prev.l)) / prev.o : null,
+    };
+  });
+  return rows.filter(Boolean);
+};
+
+const quintiles = (rows, key, fmt) => {
+  const list = rows.filter((r) => r[key] !== null && r[key] !== undefined).sort((a, b) => a[key] - b[key]);
+  if (list.length < 10) return null;
+  const out = [];
+  for (let q = 0; q < 5; q++) {
+    const part = list.slice(Math.floor((q * list.length) / 5), Math.floor(((q + 1) * list.length) / 5));
+    if (!part.length) continue;
+    const p = part.map((x) => Number(x.d.dayPnl) || 0);
+    out.push({
+      key: `Q${q + 1}${q === 0 ? " (lowest)" : q === 4 ? " (highest)" : ""}`,
+      from: fmt(part[0][key]),
+      to: fmt(part[part.length - 1][key]),
+      days: part.length,
+      pnl: r2(sum(p)),
+      avgPerDay: r2(sum(p) / part.length),
+      greenPct: pct(p.filter((x) => x > 0).length, part.length),
+    });
+  }
+  return out;
+};
+
+// ---------- phase 2: needs the per-trade detail from enrich.js ----------
+
+const buildAnatomy = (trades) => {
+  const ex = trades.filter((t) => t.ex);
+  if (ex.length < 10 || ex.length < trades.length * 0.5) return null;
+  const winners = ex.filter((t) => t.pnl > 0);
+  const losers = ex.filter((t) => t.pnl <= 0);
+  const avgLossAmt = losers.length ? -mean(losers.map((t) => t.pnl)) : 0;
+  const stride = Math.max(1, Math.ceil(ex.length / 500));
+  const scatter = ex.filter((_, i) => i % stride === 0).map((t) => ({ mae: t.ex.mae, mfe: t.ex.mfe, pnl: r2(t.pnl) }));
+
+  const depth = (t) => (avgLossAmt > 0 ? -t.ex.mae / avgLossAmt : 0); // how far the trade went toward an average loss
+  const holdLabel = (m) => (m < 5 ? "0-5 min" : m < 15 ? "5-15 min" : m < 30 ? "15-30 min" : m < 60 ? "30-60 min" : m < 120 ? "1-2 hours" : "2 hours +");
+  const stops = ex.filter(isStop);
+  const mnyLabel = (v) => (v === null ? null : v === 0 ? "ATM" : v > 0 ? `ITM ${v}` : `OTM ${-v}`);
+  const mnyRows = groupRows(ex, (t) => mnyLabel(t.ex.mny)).sort((a, b) => {
+    const val = (k) => (k === "ATM" ? 0 : k.startsWith("ITM") ? Number(k.slice(4)) : -Number(k.slice(4)));
+    return val(b.key) - val(a.key);
+  });
+
+  // distance of the entry price beyond the pivot level (pivot strategies only)
+  const pivotDist = ex
+    .map((t) => {
+      const m = /^(P|R[1-3]|S[1-3])\s+([\d.]+)/.exec(String(t.pivot || ""));
+      return m ? { t, dist: Number(t.entryPrice) - Number(m[2]) } : null;
+    })
+    .filter(Boolean);
+  const band = (x) => (x < 12 ? "under 12 pts" : x < 20 ? "12-20 pts" : x < 35 ? "20-35 pts" : "35 pts +");
+
+  return {
+    coverage: { trades: ex.length, of: trades.length },
+    scatter,
+    mae: {
+      winnersAvg: winners.length ? r2(mean(winners.map((t) => t.ex.mae))) : null,
+      losersAvg: losers.length ? r2(mean(losers.map((t) => t.ex.mae))) : null,
+      avgLoss: r2(avgLossAmt),
+      winnersHalfWayToAvgLossPct: pct(winners.filter((t) => depth(t) >= 0.5).length, winners.length),
+      winnersNearAvgLossPct: pct(winners.filter((t) => depth(t) >= 0.8).length, winners.length),
+      winnersNeverUnderwaterPct: pct(winners.filter((t) => t.ex.mae > -1).length, winners.length),
+    },
+    mfe: {
+      avgAll: r2(mean(ex.map((t) => t.ex.mfe))),
+      winnersAvg: winners.length ? r2(mean(winners.map((t) => t.ex.mfe))) : null,
+      losersAvg: losers.length ? r2(mean(losers.map((t) => t.ex.mfe))) : null,
+      // how much of their best point the winning trades kept (losers are not mixed in)
+      captureRatioPct: sum(winners.map((t) => t.ex.mfe)) > 0 ? r2((100 * sum(winners.map((t) => t.pnl))) / sum(winners.map((t) => t.ex.mfe))) : null,
+      winnersCapturePct: winners.length ? r2(mean(winners.filter((t) => t.ex.mfe > 0).map((t) => (100 * t.pnl) / t.ex.mfe))) : null,
+      winnersGivenBack: winners.length ? r2(mean(winners.map((t) => t.ex.mfe - t.pnl))) : null,
+      losersOnceInProfitPct: pct(losers.filter((t) => t.ex.mfe > 0).length, losers.length),
+      losersOnceInProfitAvgPeak: losers.filter((t) => t.ex.mfe > 0).length ? r2(mean(losers.filter((t) => t.ex.mfe > 0).map((t) => t.ex.mfe))) : null,
+      minutesToPeakWinners: winners.length ? r2(mean(winners.map((t) => t.ex.tm))) : null,
+      minutesToPeakLosers: losers.length ? r2(mean(losers.map((t) => t.ex.tm))) : null,
+    },
+    holding: {
+      avgWinnersMin: winners.length ? r2(mean(winners.map((t) => t.ex.hold))) : null,
+      avgLosersMin: losers.length ? r2(mean(losers.map((t) => t.ex.hold))) : null,
+      buckets: groupRows(ex, (t) => holdLabel(t.ex.hold), ["0-5 min", "5-15 min", "15-30 min", "30-60 min", "1-2 hours", "2 hours +"]),
+    },
+    quickStops: [5, 10, 15, 30].map((n) => {
+      const q = stops.filter((t) => t.ex.hold <= n);
+      return { within: n, trades: q.length, shareOfAllPct: pct(q.length, ex.length), shareOfStopsPct: pct(q.length, stops.length), pnl: r2(sum(q.map((t) => t.pnl))) };
+    }),
+    stopTrades: stops.length,
+    byMoneyness: mnyRows,
+    byPivotDistance: pivotDist.length >= ex.length * 0.5 ? groupRows(pivotDist.map((x) => ({ ...x.t, _band: band(x.dist) })), (t) => t._band, ["under 12 pts", "12-20 pts", "20-35 pts", "35 pts +"]) : [],
+  };
+};
+
+const buildLeftOnTable = (trades, days) => {
+  const ex = trades.filter((t) => t.ex);
+  if (ex.length < 10 || ex.length < trades.length * 0.5) return null;
+  const avgOf = (list, f) => {
+    const v = list.map(f).filter((x) => x !== null && x !== undefined);
+    return v.length ? r2(mean(v)) : null;
+  };
+  const drift = (key, list) => ({
+    key,
+    trades: list.length,
+    d5: avgOf(list, (t) => t.ex.d5),
+    d15: avgOf(list, (t) => t.ex.d15),
+    d30: avgOf(list, (t) => t.ex.d30),
+    risingAfter15Pct: pct(list.filter((t) => t.ex.d15 > 0).length, list.filter((t) => t.ex.d15 !== null).length),
+  });
+  const stops = ex.filter(isStop);
+  const exits = {};
+  for (const t of ex) (exits[t.exitType || "-"] ||= []).push(t);
+  const back = stops.filter((t) => t.ex.pk !== null && t.ex.pk >= -t.pnl); // price got back to the entry price within 30 minutes
+  const backAbove = stops.filter((t) => t.ex.pk !== null && t.ex.pk >= -t.pnl + Math.max(0, mean(ex.filter((x) => x.pnl > 0).map((x) => x.pnl)) || 0));
+  const withPk = stops.filter((t) => t.ex.pk !== null);
+
+  const gb = days.filter((d) => d.intra).map((d) => ({ date: d.date, peak: d.intra.peak, close: Number(d.dayPnl) || 0, giveBack: r2(d.intra.peak - (Number(d.dayPnl) || 0)) }));
+  const profitDays = gb.filter((x) => x.peak > 0);
+  return {
+    postExit: [drift("All trades", ex), ...(stops.length ? [drift("Stopped trades", stops)] : []), ...Object.entries(exits).sort((a, b) => b[1].length - a[1].length).map(([k, v]) => drift(`Exit: ${k}`, v))],
+    stopped: {
+      trades: stops.length,
+      backToEntryPct: pct(back.length, withPk.length),
+      backAboveTargetPct: pct(backAbove.length, withPk.length),
+      avgBestAfterStop: withPk.length ? r2(mean(withPk.map((t) => t.ex.pk))) : null,
+      note: "Share of stopped trades whose option price came back to the entry price (or went on to gain an average win) within 30 minutes of the stop.",
+    },
+    capture: {
+      winnersGivenBack: avgOf(ex.filter((t) => t.pnl > 0), (t) => t.ex.mfe - t.pnl),
+      captureRatioPct: (() => {
+        const w = ex.filter((t) => t.pnl > 0);
+        return sum(w.map((t) => t.ex.mfe)) > 0 ? r2((100 * sum(w.map((t) => t.pnl))) / sum(w.map((t) => t.ex.mfe))) : null;
+      })(),
+    },
+    daysGivingBack: {
+      daysWithProfitAtSomePoint: profitDays.length,
+      avgPeak: profitDays.length ? r2(mean(profitDays.map((x) => x.peak))) : null,
+      avgGiveBack: profitDays.length ? r2(mean(profitDays.map((x) => x.giveBack))) : null,
+      peakedInProfitClosedRed: profitDays.filter((x) => x.close < 0).length,
+      gaveBackHalf: profitDays.filter((x) => x.peak >= 2000 && x.giveBack >= 0.5 * x.peak).length,
+      top: [...profitDays].sort((a, b) => b.giveBack - a.giveBack).slice(0, 10),
+    },
+  };
+};
+
+const buildRegime = (days) => {
+  const rows = regimeMetrics(days);
+  if (rows.length < 20) return null;
+  const pctFmt = (v) => `${v.toFixed(2)}%`;
+  const make = (key, title, unit, fmt, wording) => {
+    const q = quintiles(rows, key, fmt);
+    if (!q) return null;
+    const first = q[0];
+    const last = q[q.length - 1];
+    const money = (v) => `${v < 0 ? "lost" : "made"} ${inrStr(Math.abs(v))}`;
+    return { key, title, unit, quintiles: q, statement: `${wording[0]} (${first.from} to ${first.to}) ${money(first.pnl)}; ${wording[1]} (${last.from} to ${last.to}) ${money(last.pnl)}.` };
+  };
+  const openType = (r) => (r.gap === null ? null : r.gap > 0.25 ? "Gap up (over +0.25%)" : r.gap < -0.25 ? "Gap down (under -0.25%)" : "Flat open");
+  const typeMap = new Map();
+  for (const r of rows) {
+    const k = openType(r);
+    if (!k) continue;
+    if (!typeMap.has(k)) typeMap.set(k, []);
+    typeMap.get(k).push(r.d);
+  }
+  const dayRowOf = (key, list) => {
+    const p = list.map((d) => Number(d.dayPnl) || 0);
+    return { key, days: list.length, pnl: r2(sum(p)), avgPerDay: list.length ? r2(sum(p) / list.length) : 0, greenPct: pct(p.filter((x) => x > 0).length, list.length) };
+  };
+  return {
+    days: rows.length,
+    metrics: [
+      make("range", "Day range", "% of the open", pctFmt, ["the quietest fifth of days", "the widest fifth"]),
+      make("gap", "Opening gap", "% vs previous close", (v) => `${v > 0 ? "+" : ""}${v.toFixed(2)}%`, ["the biggest gap-down fifth", "the biggest gap-up fifth"]),
+      make("trend", "Trend versus chop", "|close - open| / range (1 = one-way day)", (v) => v.toFixed(2), ["the choppiest fifth of days", "the most trending fifth"]),
+      make("prevRange", "Previous day's range", "% of the open", pctFmt, ["after the quietest fifth of previous days", "after the widest fifth"]),
+    ].filter(Boolean),
+    opening: ["Gap up (over +0.25%)", "Flat open", "Gap down (under -0.25%)"].filter((k) => typeMap.has(k)).map((k) => dayRowOf(k, typeMap.get(k))),
+    note: "Days are grouped by NIFTY's own behaviour (from the 1-minute option feed). These are statements of fact about this run, not new rules applied to it.",
+  };
+};
+
+const inrStr = (v) => `Rs. ${Math.round(v).toLocaleString("en-IN")}`;
+
+const buildDayRisk = (days, params) => {
+  const withIntra = days.filter((d) => d.intra);
+  if (withIntra.length < 10) return null;
+  const sl = typeof params?.dayMaxLoss === "number" && params.dayMaxLoss < 0 ? params.dayMaxLoss : null;
+  const tg = typeof (params?.dayTarget ?? params?.dayMaxProfit) === "number" && (params?.dayTarget ?? params?.dayMaxProfit) > 0 ? params?.dayTarget ?? params?.dayMaxProfit : null;
+  const troughs = withIntra.map((d) => d.intra.trough);
+  const peaks = withIntra.map((d) => d.intra.peak);
+  const band = (vals, limit, sign) => {
+    if (!limit) return null;
+    const edges = [
+      ["Reached the limit", (v) => sign * v >= Math.abs(limit) * 0.995],
+      ["80-100% of the limit", (v) => sign * v >= Math.abs(limit) * 0.8 && sign * v < Math.abs(limit) * 0.995],
+      ["50-80% of the limit", (v) => sign * v >= Math.abs(limit) * 0.5 && sign * v < Math.abs(limit) * 0.8],
+      ["Under 50% of the limit", (v) => sign * v < Math.abs(limit) * 0.5],
+    ];
+    return edges.map(([label, f]) => {
+      const list = withIntra.filter((d) => f(sign < 0 ? d.intra.trough : d.intra.peak));
+      return { key: label, days: list.length, pnl: r2(sum(list.map((d) => Number(d.dayPnl) || 0))), avgPerDay: list.length ? r2(sum(list.map((d) => Number(d.dayPnl) || 0)) / list.length) : 0, greenPct: pct(list.filter((d) => d.dayPnl > 0).length, list.length) };
+    });
+  };
+  return {
+    days: withIntra.length,
+    dayLossLimit: sl,
+    dayProfitTarget: tg,
+    trough: { histogram: histogramOf(troughs), avg: r2(mean(troughs)), median: r2(median(troughs)), worst: r2(Math.min(...troughs)), bands: band(troughs, sl, -1) },
+    peak: { histogram: histogramOf(peaks), avg: r2(mean(peaks)), median: r2(median(peaks)), best: r2(Math.max(...peaks)), bands: band(peaks, tg, 1) },
+    note: "The running P&L is marked at each minute's close (closed trades plus open trades), so it is a close estimate of the intraday path; days that ended on a limit are exact.",
+  };
 };
 
 // ---------- main ----------
@@ -457,7 +709,7 @@ export function buildAnalytics(result) {
   };
 
   return {
-    version: 1,
+    version: 2,
     period: { from: days[0].date, to: days[n - 1].date, days: n },
     inputs: { params: result?.params || null, dataSource: result?.meta?.dataSource || null },
     scorecard,
@@ -465,6 +717,13 @@ export function buildAnalytics(result) {
     cuts,
     reliability,
     dataFlags,
+    ...(() => {
+      const anatomy = buildAnatomy(trades);
+      const leftOnTable = buildLeftOnTable(trades, days);
+      const regime = buildRegime(days);
+      const dayRisk = buildDayRisk(days, result?.params);
+      return { ...(anatomy ? { anatomy } : {}), ...(leftOnTable ? { leftOnTable } : {}), ...(regime ? { regime } : {}), ...(dayRisk ? { dayRisk } : {}) };
+    })(),
   };
 }
 

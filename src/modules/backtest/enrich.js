@@ -1,0 +1,131 @@
+/**
+ * Per-trade and per-day detail for the analysis, recorded once per simulated day from the option bars the run
+ * already holds. Nothing here changes a trade, its price or its P&L: it only adds observations.
+ *
+ *   trade.ex = { mae, mfe, tm, hold, spot, mny, d5, d15, d30, pk }
+ *     mae   worst unrealised P&L during the trade (Rs, 0 or negative)   mfe  best unrealised P&L (Rs, 0 or positive)
+ *     tm    minutes from entry to the best point                          hold minutes from entry to exit
+ *     spot  NIFTY at the entry minute                                     mny  moneyness in strike steps (+ = in the money)
+ *     d5 / d15 / d30  where the option closed 5 / 15 / 30 minutes after the exit, against the exit price (Rs, + = kept rising)
+ *     pk    best price reached in the 30 minutes after the exit, against the exit price (Rs)
+ *   day.mkt   = { o, h, l, c } of NIFTY (1-minute closes of the option feed), day.intra = { peak, trough } of the day's
+ *   running P&L (closed trades + open trades marked at each minute's close), both rounded.
+ *
+ * Bars are 1-minute, so inside a minute the order of high and low is not known: a trade's best and worst points use the
+ * whole of its entry and exit minutes, then are clamped so they never sit inside the realised result.
+ */
+
+const LOT = 65;
+const STEP = 50;
+
+const toMin = (t) => {
+  const [h, m] = String(t || "").split(":").map(Number);
+  return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null;
+};
+const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+const r2 = (x) => Math.round(x * 100) / 100;
+const OPEN = 9 * 60 + 15;
+const LAST = 15 * 60 + 29;
+
+/** the value of the bar map at a minute, or the latest earlier one (null before the first bar) */
+const closeAt = (bars, min) => {
+  for (let m = Math.min(min, LAST); m >= OPEN; m--) {
+    const b = bars[hhmm(m)];
+    if (b) return b[3];
+  }
+  return null;
+};
+
+export function enrichDay(out, options) {
+  try {
+    if (!options || options.holiday) return;
+    const spot = options.spot || {};
+    const spotAt = (min) => {
+      for (let m = Math.min(min, LAST); m >= OPEN; m--) if (spot[hhmm(m)]) return spot[hhmm(m)];
+      return null;
+    };
+
+    // ----- per trade -----
+    const marks = []; // for the day's running P&L
+    for (const t of out.trades || []) {
+      const bars = options[t.side]?.get(Number(t.strike));
+      const eMin = toMin(t.entryTime);
+      const xMin = toMin(t.exitTime);
+      const entry = Number(t.entryPrice);
+      const exit = Number(t.exitPrice);
+      const qty = Number(t.quantity) || LOT * (Number(t.lot) || 1);
+      if (!bars || eMin === null || xMin === null || !Number.isFinite(entry) || !Number.isFinite(exit)) continue;
+
+      let hi = Math.max(entry, exit);
+      let lo = Math.min(entry, exit);
+      let hiAt = exit >= entry ? xMin : eMin;
+      for (let m = eMin; m <= xMin; m++) {
+        const b = bars[hhmm(m)];
+        if (!b) continue;
+        if (b[1] > hi) {
+          hi = b[1];
+          hiAt = m;
+        }
+        if (b[2] < lo) lo = b[2];
+      }
+      const s = spotAt(eMin);
+      let mny = null;
+      if (s) {
+        const atm = Math.round(s / STEP) * STEP;
+        mny = t.side === "CE" ? (atm - Number(t.strike)) / STEP : (Number(t.strike) - atm) / STEP;
+      }
+      // after the exit: where it closed 5 / 15 / 30 minutes later, and the best price in those 30 minutes
+      const after = (n) => {
+        const m = xMin + n;
+        if (m > LAST) return null;
+        const c = closeAt(bars, m);
+        return c === null ? null : r2((c - exit) * qty);
+      };
+      let pk = null;
+      for (let m = xMin + 1; m <= Math.min(xMin + 30, LAST); m++) {
+        const b = bars[hhmm(m)];
+        if (b && (pk === null || b[1] > pk)) pk = b[1];
+      }
+      t.ex = {
+        mae: r2((lo - entry) * qty),
+        mfe: r2((hi - entry) * qty),
+        tm: hiAt - eMin,
+        hold: xMin - eMin,
+        spot: s,
+        mny,
+        d5: after(5),
+        d15: after(15),
+        d30: after(30),
+        pk: pk === null ? null : r2((pk - exit) * qty),
+      };
+      marks.push({ bars, eMin, xMin, entry, qty, pnl: Number(t.pnl) || 0 });
+    }
+
+    // ----- the day: NIFTY and the running P&L -----
+    const sp = Object.keys(spot).filter((k) => k >= "09:15" && k <= "15:29").sort().map((k) => Number(spot[k])).filter(Number.isFinite);
+    if (sp.length) out.mkt = { o: r2(sp[0]), h: r2(Math.max(...sp)), l: r2(Math.min(...sp)), c: r2(sp[sp.length - 1]) };
+
+    if (marks.length) {
+      let peak = 0;
+      let trough = 0;
+      for (let m = OPEN; m <= LAST; m++) {
+        let run = 0;
+        for (const k of marks) {
+          if (m >= k.xMin) run += k.pnl;
+          else if (m >= k.eMin) {
+            const c = closeAt(k.bars, m);
+            if (c !== null) run += (c - k.entry) * k.qty;
+          }
+        }
+        if (run > peak) peak = run;
+        if (run < trough) trough = run;
+      }
+      const fin = Number(out.dayPnl) || 0;
+      out.intra = { peak: r2(Math.max(peak, fin)), trough: r2(Math.min(trough, fin)) };
+    } else {
+      out.intra = { peak: 0, trough: 0 };
+    }
+  } catch (err) {
+    console.error("[backtest-enrich]", err.message);
+  }
+}

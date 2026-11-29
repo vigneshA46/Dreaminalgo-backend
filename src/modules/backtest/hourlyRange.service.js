@@ -43,6 +43,7 @@ import {
 } from "./backtest.service.js";
 import { summarize, inr } from "./backtestRunner.js";
 import { indexMarkers, optionTradeCharts, cleanCandles } from "./charts.js";
+import { enrichDay } from "./enrich.js";
 
 // =========================
 // CONFIG
@@ -714,6 +715,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       ...(rules.includeCandles && !input.slim ? { indexCandles: sim.indexCandles() } : {}),
       trades: sim.trades,
     };
+    enrichDay(out, options); // per-trade best / worst / after-exit detail and the day's market + running P&L, for the analysis
     // the day's charts: handed to a background job's store, or sent with a single-day result (never saved)
     const charts = sim.buildCharts();
     if (input.collectCharts) input.collectCharts(day, charts);

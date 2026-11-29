@@ -7,6 +7,7 @@
  *   summarize(days)           -> { summary, trades, inr } common stats
  */
 
+import { enrichDay } from "./enrich.js";
 import {
   BacktestError,
   round,
@@ -178,6 +179,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
     };
     // strategy-specific per-day fields (levels, ATM ...)
     if (sim.dayExtras) Object.assign(out, sim.dayExtras());
+    enrichDay(out, today); // per-trade best / worst / after-exit detail and the day's market + running P&L, for the analysis
     // charts of the day: from the strategy, or the traded options with their entries / exits. Handed to a
     // background job's store, or sent with a single-day result; never stored in the database
     let charts = out.charts;
