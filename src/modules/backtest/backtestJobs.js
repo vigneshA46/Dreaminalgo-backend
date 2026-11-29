@@ -36,6 +36,7 @@ export function startJob({ owner, key, input, run }) {
     owner,
     key,
     options: input.options ?? null, // the settings of this run (no credentials), saved together with its days
+    dataSource: input.dataSource || "dhan", // "cloudflare" runs can never be saved
     status: "running", // running | done | stopped | error
     progress: { done: 0, total: 0, date: null },
     result: null,
@@ -125,7 +126,7 @@ export function getSaveSource(token, owner) {
   const j = jobs.get(token);
   if (j) {
     if (j.owner !== owner || j.status === "running" || !j.result) return null;
-    return { key: j.key, result: j.result, options: j.options };
+    return { key: j.key, result: j.result, options: j.options, dataSource: j.dataSource };
   }
   const s = stash.get(token);
   if (!s || s.owner !== owner) return null;

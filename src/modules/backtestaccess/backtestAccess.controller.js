@@ -155,16 +155,19 @@ export const runMyBacktest = async (req, res) => {
     if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
     const result = await strategy.run(input);
 
-    await service.logRunService({
-      userId, key, date,
-      status: result.success ? "ok" : "failed",
-      netPnl: result.summary?.netPnl,
-      trades: result.summary?.totalTrades ?? 0,
-      durationSec: result.meta?.durationSec,
-    });
+    // runs on the Cloudflare data are never stored: no run log row, no save token (see also saveMyBacktest)
+    if (!useCf) {
+      await service.logRunService({
+        userId, key, date,
+        status: result.success ? "ok" : "failed",
+        netPnl: result.summary?.netPnl,
+        trades: result.summary?.totalTrades ?? 0,
+        durationSec: result.meta?.durationSec,
+      });
+    }
 
     // writers can save what they just ran: the server keeps its own copy and hands out a token
-    const saveToken = result.success && access.can_write ? stashResult({ owner: `user:${userId}`, key, result, options: req.body?.options ?? null }) : undefined;
+    const saveToken = !useCf && result.success && access.can_write ? stashResult({ owner: `user:${userId}`, key, result, options: req.body?.options ?? null }) : undefined;
     res.status(result.success ? 200 : 502).json(
       result.success ? { ...result, ...(saveToken ? { saveToken } : {}) } : { ...result, message: "Backtest failed for this day — see errors / logs" }
     );
@@ -180,10 +183,12 @@ export const runMyBacktest = async (req, res) => {
       status = 503;
       message = "Backtest data access is temporarily unavailable. Please try again later.";
     }
-    await service.logRunService({
-      userId, key, date,
-      status: "error", error: err.message, durationSec: (Date.now() - started) / 1000,
-    });
+    if (req.body?.dataSource !== "cloudflare") {
+      await service.logRunService({
+        userId, key, date,
+        status: "error", error: err.message, durationSec: (Date.now() - started) / 1000,
+      });
+    }
     if (status >= 500) console.error("[backtest-access] run failed:", err);
     res.status(status).json({ success: false, message, errors: [message] });
   } finally {
@@ -228,7 +233,7 @@ export const startMyBacktestJob = async (req, res) => {
     RANGE_VALIDATORS[key](input.options);
     if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
     const jobId = startJob({ owner: `user:${userId}`, key, input, run: strategy.run });
-    await service.logRunService({ userId, key, date, status: "ok", trades: 0 }).catch(() => {});
+    if (!useCf) await service.logRunService({ userId, key, date, status: "ok", trades: 0 }).catch(() => {});
     res.status(202).json({ success: true, jobId });
   } catch (err) {
     let status = err instanceof BacktestError ? err.status : 500;
@@ -301,6 +306,9 @@ export const saveMyBacktest = async (req, res) => {
     if (!access?.can_write) return res.status(403).json({ success: false, message: "You don't have permission to save this backtest" });
 
     const source = getSaveSource(token, `user:${userId}`);
+    if (source?.dataSource === "cloudflare") {
+      return res.status(403).json({ success: false, message: "Backtests run on the Cloudflare data are not saved" });
+    }
     if (!source || source.key !== key) {
       return res.status(404).json({ success: false, message: "This run is no longer available to save (it expired or the server restarted) — run it again" });
     }
