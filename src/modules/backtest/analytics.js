@@ -351,6 +351,100 @@ const buildDayRisk = (days, params) => {
   };
 };
 
+// ---------- phase 3: Monte-Carlo on the daily results, and the capital the trades needed ----------
+
+const MC_RUNS = 3000;
+const MC_FAN_POINTS = 120;
+
+/**
+ * Reshuffle the actual daily P&Ls (same days, random order) many times. Every shuffled path ends at the same net P&L,
+ * so only the order, and with it the drawdown and the losing streaks, changes. Settings stay fixed; nothing is re-run.
+ */
+const monteCarlo = (dayPnls, actualDd, actualStreak) => {
+  const n = dayPnls.length;
+  if (n < 20) return null;
+  const rnd = mulberry32(n * 104729 + 17);
+  const work = Float64Array.from(dayPnls);
+  const dds = new Float64Array(MC_RUNS);
+  const streaks = new Int32Array(MC_RUNS);
+  const steps = [...new Set(Array.from({ length: Math.min(n, MC_FAN_POINTS) }, (_, i) => Math.round((i * (n - 1)) / (Math.min(n, MC_FAN_POINTS) - 1))))];
+  const stepAt = new Map(steps.map((x, i) => [x, i]));
+  const fan = steps.map(() => new Float64Array(MC_RUNS));
+  for (let r = 0; r < MC_RUNS; r++) {
+    for (let i = n - 1; i > 0; i--) {
+      const j = Math.floor(rnd() * (i + 1));
+      const t = work[i];
+      work[i] = work[j];
+      work[j] = t;
+    }
+    let cum = 0;
+    let peak = 0;
+    let dd = 0;
+    let st = 0;
+    let longest = 0;
+    for (let i = 0; i < n; i++) {
+      cum += work[i];
+      if (cum > peak) peak = cum;
+      if (cum - peak < dd) dd = cum - peak;
+      st = work[i] < 0 ? st + 1 : 0;
+      if (st > longest) longest = st;
+      const k = stepAt.get(i);
+      if (k !== undefined) fan[k][r] = cum;
+    }
+    dds[r] = dd;
+    streaks[r] = longest;
+  }
+  const sortedDd = Array.from(dds).sort((a, b) => a - b); // most negative first
+  const sortedSt = Array.from(streaks).sort((a, b) => a - b);
+  const deeper = sortedDd.filter((x) => x < actualDd - 0.005).length;
+  return {
+    runs: MC_RUNS,
+    days: n,
+    actualMaxDrawdown: r2(actualDd),
+    // drawdown depth that this share of the shuffled orders stayed within (a negative number)
+    drawdown: { median: r2(quantile(sortedDd, 0.5)), p90: r2(quantile(sortedDd, 0.1)), p95: r2(quantile(sortedDd, 0.05)), p99: r2(quantile(sortedDd, 0.01)), worst: r2(sortedDd[0]) },
+    shareWithDeeperDrawdownPct: pct(deeper, MC_RUNS),
+    losingStreakDays: { actual: actualStreak, median: quantile(sortedSt, 0.5), p95: quantile(sortedSt, 0.95), p99: quantile(sortedSt, 0.99), worst: sortedSt[sortedSt.length - 1] },
+    fan: steps.map((x, i) => {
+      const v = Array.from(fan[i]).sort((a, b) => a - b);
+      return { day: x + 1, p5: r2(quantile(v, 0.05)), p50: r2(quantile(v, 0.5)), p95: r2(quantile(v, 0.95)) };
+    }),
+    finalNet: r2(sum(dayPnls)),
+  };
+};
+
+/** premium paid for the buy positions open at the same time (options buying has no margin beyond the premium) */
+const capitalNeeded = (days) => {
+  const per = [];
+  let maxOpen = 0;
+  for (const d of days) {
+    const ev = [];
+    for (const t of d.trades || []) {
+      const e = toMin(t.entryTime);
+      const x = toMin(t.exitTime);
+      const qty = Number(t.quantity) || 65 * (Number(t.lot) || 1);
+      const v = Number(t.entryPrice) * qty;
+      if (e === null || x === null || !Number.isFinite(v)) continue;
+      ev.push([e, 1, v], [x, 0, -v]); // at the same minute the exit counts before the next entry
+    }
+    ev.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let cur = 0;
+    let open = 0;
+    let peak = 0;
+    for (const [, kind, v] of ev) {
+      cur += v;
+      open += kind ? 1 : -1;
+      if (cur > peak) peak = cur;
+      if (open > maxOpen) maxOpen = open;
+    }
+    per.push({ date: d.date, exposure: r2(peak) });
+  }
+  const vals = per.map((x) => x.exposure).filter((x) => x > 0).sort((a, b) => a - b);
+  if (!vals.length) return null;
+  const top = [...per].sort((a, b) => b.exposure - a.exposure).slice(0, 5);
+  return { max: vals[vals.length - 1], p95: r2(quantile(vals, 0.95)), avg: r2(mean(vals)), median: r2(quantile(vals, 0.5)), maxOpenPositions: maxOpen, top };
+};
+
 // ---------- main ----------
 
 export function buildAnalytics(result) {
@@ -704,12 +798,13 @@ export function buildAnalytics(result) {
     notes: [
       "P&L is gross: no brokerage, taxes or slippage; fills come from 1-minute bars, so treat the result as an estimate, not tick-exact.",
       "Sharpe and Sortino use daily P&L in rupees, 252 trading days a year and a 0% risk-free rate. Calmar is net P&L divided by the maximum drawdown.",
+      "Monte-Carlo reshuffles the actual daily results (same days, random order) so every path ends at the same net P&L; only the drawdown and the losing streaks change.",
       `Bootstrap numbers resample the ${n} trading days ${BOOTSTRAP_RUNS} times (fixed seed, so a run always gives the same figures).`,
     ],
   };
 
   return {
-    version: 2,
+    version: 3,
     period: { from: days[0].date, to: days[n - 1].date, days: n },
     inputs: { params: result?.params || null, dataSource: result?.meta?.dataSource || null },
     scorecard,
@@ -722,7 +817,16 @@ export function buildAnalytics(result) {
       const leftOnTable = buildLeftOnTable(trades, days);
       const regime = buildRegime(days);
       const dayRisk = buildDayRisk(days, result?.params);
-      return { ...(anatomy ? { anatomy } : {}), ...(leftOnTable ? { leftOnTable } : {}), ...(regime ? { regime } : {}), ...(dayRisk ? { dayRisk } : {}) };
+      const mc = monteCarlo(dayPnls, maxDd, longestRedDays);
+      const capital = capitalNeeded(days);
+      return {
+        ...(anatomy ? { anatomy } : {}),
+        ...(leftOnTable ? { leftOnTable } : {}),
+        ...(regime ? { regime } : {}),
+        ...(dayRisk ? { dayRisk } : {}),
+        ...(mc ? { monteCarlo: mc } : {}),
+        ...(capital ? { capital } : {}),
+      };
     })(),
   };
 }
