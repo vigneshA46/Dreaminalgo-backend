@@ -160,6 +160,19 @@ export class CloudflareData {
     return getGz(`${cfg().prefix}${key}`);
   }
 
+  /** read-ahead: start loading the next trading days' files while the current day is simulated (results are not awaited) */
+  warm(day) {
+    let d = day;
+    for (let n = 0; n < 6; ) {
+      d = addDays(d, 1);
+      if (isWeekend(d)) continue;
+      n += 1;
+      for (const k of [`opt_${d}_c1.json.gz`, `idx_${d}.json.gz`]) {
+        if (!gzCache.has(`${cfg().prefix}${k}`)) getGz(`${cfg().prefix}${k}`).catch(() => {});
+      }
+    }
+  }
+
   async day(day, code = 1) {
     const key = `${day}_c${code}`;
     if (this.mem.has(key)) return this.mem.get(key);

@@ -635,6 +635,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
     let index;
     try {
       const calls0 = dh.calls;
+      dh.warm?.(day);
       options = await dh.day(day, 1);
       if (options.holiday) {
         days.push({ ...rec, status: "holiday", message: "market holiday / no data" });

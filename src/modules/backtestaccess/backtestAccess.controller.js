@@ -119,6 +119,7 @@ const RANGE_VALIDATORS = {
 };
 const RANGE_KEYS = new Set(Object.keys(RANGE_VALIDATORS));
 const MAX_USER_RANGE_DAYS = 31;
+const MAX_USER_RANGE_DAYS_CLOUDFLARE = 400; // stored data: a year or more per run
 
 // POST /api/backtest-access/my/run/:key   body: { date: "YYYY-MM-DD", options? (strategies with settings) }
 export const runMyBacktest = async (req, res) => {
@@ -208,8 +209,9 @@ export const startMyBacktestJob = async (req, res) => {
     return res.status(400).json({ success: false, message: "date and toDate are required as YYYY-MM-DD, toDate not before date" });
   }
   const span = Math.round((Date.parse(toDate) - Date.parse(date)) / 86400000) + 1;
-  if (span > MAX_USER_RANGE_DAYS) {
-    return res.status(400).json({ success: false, message: `Pick at most ${MAX_USER_RANGE_DAYS} days per run` });
+  const maxSpan = req.body?.dataSource === "cloudflare" ? MAX_USER_RANGE_DAYS_CLOUDFLARE : MAX_USER_RANGE_DAYS;
+  if (span > maxSpan) {
+    return res.status(400).json({ success: false, message: `Pick at most ${maxSpan} days per run` });
   }
 
   try {

@@ -84,6 +84,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
     let daily = null;
     try {
       const calls0 = dh.calls;
+      dh.warm?.(day);
       today = await dh.day(day, 1);
       if (today.holiday) {
         days.push({ ...rec, status: "holiday", message: "market holiday / no data" });
