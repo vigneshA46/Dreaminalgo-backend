@@ -744,6 +744,12 @@ UNIQUE (user_id, strategy_id, broker_account_id, type);
         ADD COLUMN IF NOT EXISTS can_write BOOLEAN NOT NULL DEFAULT false;
     `);
 
+    /* BACKTEST: may use the Cloudflare copy of the market data ("Use Cloudflare data" switch) instead of the platform Dhan login */
+    await pool.query(`
+      ALTER TABLE backtest_strategy_access
+        ADD COLUMN IF NOT EXISTS can_cloudflare BOOLEAN NOT NULL DEFAULT false;
+    `);
+
     /* BACKTEST: saved results. One version per strategy + day (a new save replaces the old one).
        Same idea as trade_legs / paper_trades. Times are IST wall-clock. */
     await pool.query(`

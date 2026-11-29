@@ -12,12 +12,23 @@ import * as supertrendEma1minService from "./supertrendEma1min.service.js";
 import * as pivotCumService from "./pivotCumulative.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
 import { startJob, getJob, cancelJob, getJobCharts } from "./backtestJobs.js";
+import { assertCloudflareRange, cloudflareRange } from "./cloudflareData.js";
+
+// GET /api/backtest/cloudflare-range -> { from, to } the dates the Cloudflare data covers
+export const cloudflareRangeHandler = async (req, res) => {
+  try {
+    res.status(200).json({ success: true, ...(await cloudflareRange()) });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
 
 // same input checks, status codes and error shape for every backtest endpoint
 const runBacktest = (runner) => async (req, res) => {
   let input;
   try {
     input = backtestService.validateBacktestInput(req.body);
+    if (input.dataSource === "cloudflare") await assertCloudflareRange(input.fromDate, input.toDate);
   } catch (err) {
     return res.status(err.status || 400).json({
       success: false,
@@ -108,12 +119,14 @@ const RANGE_JOBS = {
   nifty_supertrend_ema_buying_1min: { run: supertrendEma1minService.runNiftySupertrendEmaBuying1minBacktest, validate: supertrendEma1minService.validateSt1mOptions },
 };
 
-const startRangeJob = (key) => (req, res) => {
+const startRangeJob = (key) => async (req, res) => {
   try {
     const input = backtestService.validateBacktestInput(req.body);
     RANGE_JOBS[key].validate(input.options);
-    // the Dhan client id is the owner: one running range job per account
-    const jobId = startJob({ owner: `dhan:${input.clientId}`, key, input, run: RANGE_JOBS[key].run });
+    if (input.dataSource === "cloudflare") await assertCloudflareRange(input.fromDate, input.toDate);
+    // the Dhan client id is the owner: one running range job per account (Cloudflare runs: one per admin)
+    const owner = input.dataSource === "cloudflare" ? `cloudflare:${req.user?.id ?? "admin"}` : `dhan:${input.clientId}`;
+    const jobId = startJob({ owner, key, input, run: RANGE_JOBS[key].run });
     res.status(202).json({ success: true, jobId });
   } catch (err) {
     const status = err.status || 400;

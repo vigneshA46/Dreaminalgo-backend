@@ -21,6 +21,7 @@
  */
 
 import axios from "axios";
+import { CloudflareData } from "./cloudflareData.js";
 
 // =========================
 // CONFIG (same as live)
@@ -935,9 +936,11 @@ function validDate(s) {
 export function validateBacktestInput(body) {
   const errors = [];
   const { clientId, accessToken, fromDate, toDate } = body || {};
+  // data from the Cloudflare copy needs no Dhan login; its own date limits are checked by assertCloudflareRange
+  const cloudflare = body?.dataSource === "cloudflare";
 
-  if (!clientId || typeof clientId !== "string" && typeof clientId !== "number") errors.push("clientId is required");
-  if (!accessToken || typeof accessToken !== "string") errors.push("accessToken is required");
+  if (!cloudflare && (!clientId || (typeof clientId !== "string" && typeof clientId !== "number"))) errors.push("clientId is required");
+  if (!cloudflare && (!accessToken || typeof accessToken !== "string")) errors.push("accessToken is required");
   if (!validDate(fromDate)) errors.push("fromDate is required as YYYY-MM-DD");
   if (!validDate(toDate)) errors.push("toDate is required as YYYY-MM-DD");
 
@@ -946,15 +949,16 @@ export function validateBacktestInput(body) {
     const fiveYearsAgo = addDays(today, -5 * 365);
     if (toDate < fromDate) errors.push("toDate is before fromDate");
     if (toDate >= today) errors.push(`toDate must be before today (${today}) — only completed days can be backtested`);
-    if (fromDate < fiveYearsAgo) errors.push(`fromDate is older than Dhan's 5-year expired options history (${fiveYearsAgo})`);
+    if (!cloudflare && fromDate < fiveYearsAgo) errors.push(`fromDate is older than Dhan's 5-year expired options history (${fiveYearsAgo})`);
     const span = (new Date(`${toDate}T00:00:00Z`) - new Date(`${fromDate}T00:00:00Z`)) / 86400000 + 1;
     if (span > MAX_RANGE_DAYS) errors.push(`date range is ${span} days — max ${MAX_RANGE_DAYS} per request`);
   }
 
   if (errors.length) throw new BacktestError("Invalid input", 400, errors);
   return {
-    clientId: String(clientId).trim(),
-    accessToken: accessToken.trim(),
+    clientId: cloudflare ? "" : String(clientId).trim(),
+    accessToken: cloudflare ? "" : accessToken.trim(),
+    dataSource: cloudflare ? "cloudflare" : "dhan",
     fromDate,
     toDate,
     includeEvents: body.includeEvents === true,
@@ -966,6 +970,13 @@ export function validateBacktestInput(body) {
 // =========================
 // RUNNER
 // =========================
+
+/** the data source of a run: the Cloudflare copy of the data, or Dhan with the caller's login (same interface) */
+export function createData(input, log) {
+  return input.dataSource === "cloudflare"
+    ? new CloudflareData({ log })
+    : new DhanData({ clientId: input.clientId, accessToken: input.accessToken, log });
+}
 
 async function prevTradingDay(dh, day) {
   let d = addDays(day, -1);
@@ -982,7 +993,7 @@ async function prevTradingDay(dh, day) {
 export async function runPivotOptionBuyingCumBacktest(input) {
   const started = Date.now();
   const log = new RunLog();
-  const dh = new DhanData({ clientId: input.clientId, accessToken: input.accessToken, log });
+  const dh = createData(input, log);
 
   log.info(`backtest ${input.fromDate} -> ${input.toDate}`);
 
@@ -1104,7 +1115,7 @@ export async function runPivotOptionBuyingCumBacktest(input) {
     meta: {
       apiCalls: dh.calls,
       durationSec: round((Date.now() - started) / 1000, 1),
-      dataSource: "Dhan /v2/charts/rollingoption (expired options, 1-min, ATM±10)",
+      dataSource: input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/rollingoption (expired options, 1-min, ATM±10)",
     },
   };
 }

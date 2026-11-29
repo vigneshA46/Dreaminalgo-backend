@@ -12,6 +12,7 @@ import { validateCumOptions } from "../backtest/pivotCumulative.service.js";
 import { validateSt1mOptions } from "../backtest/supertrendEma1min.service.js";
 import { startJob, getJob, cancelJob, stashResult, getSaveSource, getJobCharts } from "../backtest/backtestJobs.js";
 import { saveRun, readSaved } from "./backtestSaved.service.js";
+import { assertCloudflareRange, cloudflareRange } from "../backtest/cloudflareData.js";
 
 const fail = (res, err) => {
   const status = err instanceof BacktestError ? err.status : 500;
@@ -142,9 +143,15 @@ export const runMyBacktest = async (req, res) => {
       return res.status(403).json({ success: false, message: "You don't have access to this backtest" });
     }
 
-    const creds = await service.getPlatformDhanCredentials();
+    // "Use Cloudflare data": only with the Cloudflare permission, then no Dhan login is involved
+    const useCf = req.body?.dataSource === "cloudflare";
+    if (useCf && !access.can_cloudflare) {
+      return res.status(403).json({ success: false, message: "You don't have access to the Cloudflare data" });
+    }
+    const creds = useCf ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
     // users run one day at a time here (ranges go through startMyBacktestJob); same date checks as the admin API
     const input = validateBacktestInput({ ...creds, fromDate: date, toDate: date, includeEvents: true, options: req.body?.options });
+    if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
     const result = await strategy.run(input);
 
     await service.logRunService({
@@ -206,12 +213,18 @@ export const startMyBacktestJob = async (req, res) => {
   }
 
   try {
-    if (!(await service.hasAccess(userId, key))) {
+    const access = await service.getAccess(userId, key);
+    if (!access?.can_run) {
       return res.status(403).json({ success: false, message: "You don't have access to this backtest" });
     }
-    const creds = await service.getPlatformDhanCredentials();
+    const useCf = req.body?.dataSource === "cloudflare";
+    if (useCf && !access.can_cloudflare) {
+      return res.status(403).json({ success: false, message: "You don't have access to the Cloudflare data" });
+    }
+    const creds = useCf ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
     const input = validateBacktestInput({ ...creds, fromDate: date, toDate, includeEvents: false, options: req.body?.options });
     RANGE_VALIDATORS[key](input.options);
+    if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
     const jobId = startJob({ owner: `user:${userId}`, key, input, run: strategy.run });
     await service.logRunService({ userId, key, date, status: "ok", trades: 0 }).catch(() => {});
     res.status(202).json({ success: true, jobId });
@@ -227,6 +240,17 @@ export const startMyBacktestJob = async (req, res) => {
     }
     if (status >= 500) console.error("[backtest-access] job start failed:", err);
     res.status(status).json({ success: false, message, errors: [message] });
+  }
+};
+
+// GET /api/backtest-access/my/cloudflare-range -> { from, to }: the dates the Cloudflare data covers (needs the Cloudflare permission somewhere)
+export const getMyCloudflareRange = async (req, res) => {
+  try {
+    const mine = await service.myStrategiesService(req.user.id);
+    if (!mine.some((s) => s.can_cloudflare)) return res.status(403).json({ success: false, message: "You don't have access to the Cloudflare data" });
+    res.status(200).json({ success: true, ...(await cloudflareRange()) });
+  } catch (err) {
+    fail(res, err);
   }
 };
 

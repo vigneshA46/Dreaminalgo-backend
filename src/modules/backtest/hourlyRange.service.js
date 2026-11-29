@@ -37,7 +37,7 @@ import {
   dowName,
   minutesBetween,
   RunLog,
-  DhanData,
+  createData,
   isExpiryDay,
   LOTSIZE,
 } from "./backtest.service.js";
@@ -512,7 +512,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
   const { candleMinutes } = rules;
   const started = Date.now();
   const log = new RunLog();
-  const dh = new DhanData({ clientId: input.clientId, accessToken: input.accessToken, log });
+  const dh = createData(input, log);
   log.info(`${strategy} backtest ${input.fromDate} -> ${input.toDate}`);
 
   const days = [];
@@ -609,7 +609,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       meta: {
         apiCalls: dh.calls,
         durationSec: round((Date.now() - started) / 1000, 1),
-        dataSource: "Dhan /v2/charts/intraday (NIFTY index 1-min) + /v2/charts/rollingoption (options, ATM±10)",
+        dataSource: input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/intraday (NIFTY index 1-min) + /v2/charts/rollingoption (options, ATM±10)",
       },
     };
   };

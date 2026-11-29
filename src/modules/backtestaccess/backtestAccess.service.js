@@ -66,7 +66,7 @@ export const listStrategyUsersService = async (key) => {
   await ensureSeeded();
   const { rows } = await pool.query(
     `SELECT u.id, u.fullname, u.email, u.mobile_number, a.created_at AS granted_at,
-            a.can_run, a.can_read, a.can_write
+            a.can_run, a.can_read, a.can_write, a.can_cloudflare
      FROM backtest_strategy_access a
      JOIN users u ON u.id = a.user_id
      WHERE a.strategy_key = $1
@@ -78,10 +78,14 @@ export const listStrategyUsersService = async (key) => {
 
 const asFlag = (v, dflt) => (typeof v === "boolean" ? v : dflt);
 
-/** perms: { can_run?, can_read?, can_write? } — a plain grant means "may run" like before */
+/** perms: { can_run?, can_read?, can_write?, can_cloudflare? } — a plain grant means "may run" like before.
+ *  can_cloudflare is an extra (the Cloudflare data switch), it does not count as a right to open the strategy. */
 const cleanPerms = (perms) => {
   const p = perms && typeof perms === "object" ? perms : {};
-  const out = { can_run: asFlag(p.can_run, true), can_read: asFlag(p.can_read, false), can_write: asFlag(p.can_write, false) };
+  const out = {
+    can_run: asFlag(p.can_run, true), can_read: asFlag(p.can_read, false), can_write: asFlag(p.can_write, false),
+    can_cloudflare: asFlag(p.can_cloudflare, false),
+  };
   if (!out.can_run && !out.can_read && !out.can_write) throw new BacktestError("Pick at least one of run / read / write (or remove the user)", 400);
   return out;
 };
@@ -93,10 +97,10 @@ export const grantAccessService = async (key, userIds, adminId, perms) => {
   const f = cleanPerms(perms);
 
   const { rowCount } = await pool.query(
-    `INSERT INTO backtest_strategy_access (strategy_key, user_id, granted_by, can_run, can_read, can_write)
-     SELECT $1, u.id, $3, $4, $5, $6 FROM users u WHERE u.id = ANY($2::uuid[])
+    `INSERT INTO backtest_strategy_access (strategy_key, user_id, granted_by, can_run, can_read, can_write, can_cloudflare)
+     SELECT $1, u.id, $3, $4, $5, $6, $7 FROM users u WHERE u.id = ANY($2::uuid[])
      ON CONFLICT (strategy_key, user_id) DO NOTHING`,
-    [key, userIds, adminId || null, f.can_run, f.can_read, f.can_write]
+    [key, userIds, adminId || null, f.can_run, f.can_read, f.can_write, f.can_cloudflare]
   );
   return { message: "Access granted", added: rowCount };
 };
@@ -105,7 +109,7 @@ export const grantAccessService = async (key, userIds, adminId, perms) => {
 export const updatePermissionsService = async (key, userId, perms) => {
   const p = perms && typeof perms === "object" ? perms : {};
   const { rows } = await pool.query(
-    `SELECT can_run, can_read, can_write FROM backtest_strategy_access WHERE strategy_key = $1 AND user_id = $2`,
+    `SELECT can_run, can_read, can_write, can_cloudflare FROM backtest_strategy_access WHERE strategy_key = $1 AND user_id = $2`,
     [key, userId]
   );
   if (!rows.length) throw new BacktestError("This user does not have access", 404);
@@ -113,10 +117,11 @@ export const updatePermissionsService = async (key, userId, perms) => {
     can_run: asFlag(p.can_run, rows[0].can_run),
     can_read: asFlag(p.can_read, rows[0].can_read),
     can_write: asFlag(p.can_write, rows[0].can_write),
+    can_cloudflare: asFlag(p.can_cloudflare, rows[0].can_cloudflare),
   });
   await pool.query(
-    `UPDATE backtest_strategy_access SET can_run = $3, can_read = $4, can_write = $5 WHERE strategy_key = $1 AND user_id = $2`,
-    [key, userId, f.can_run, f.can_read, f.can_write]
+    `UPDATE backtest_strategy_access SET can_run = $3, can_read = $4, can_write = $5, can_cloudflare = $6 WHERE strategy_key = $1 AND user_id = $2`,
+    [key, userId, f.can_run, f.can_read, f.can_write, f.can_cloudflare]
   );
   return { message: "Permissions updated", ...f };
 };
@@ -151,7 +156,7 @@ export const searchUsersService = async (q) => {
 export const myStrategiesService = async (userId) => {
   await ensureSeeded();
   const { rows } = await pool.query(
-    `SELECT s.key, s.title, s.description, a.can_run, a.can_read, a.can_write
+    `SELECT s.key, s.title, s.description, a.can_run, a.can_read, a.can_write, a.can_cloudflare
      FROM backtest_strategy_access a
      JOIN backtest_strategies s ON s.key = a.strategy_key
      WHERE a.user_id = $1 AND s.is_active = true AND (a.can_run OR a.can_read OR a.can_write)
@@ -161,10 +166,10 @@ export const myStrategiesService = async (userId) => {
   return rows.filter((r) => BACKTEST_STRATEGIES[r.key]);
 };
 
-/** the user's rights on one (active) strategy: { can_run, can_read, can_write } or null */
+/** the user's rights on one (active) strategy: { can_run, can_read, can_write, can_cloudflare } or null */
 export const getAccess = async (userId, key) => {
   const { rows } = await pool.query(
-    `SELECT a.can_run, a.can_read, a.can_write
+    `SELECT a.can_run, a.can_read, a.can_write, a.can_cloudflare
      FROM backtest_strategy_access a
      JOIN backtest_strategies s ON s.key = a.strategy_key
      WHERE a.user_id = $1 AND a.strategy_key = $2 AND s.is_active = true`,

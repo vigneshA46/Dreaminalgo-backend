@@ -14,7 +14,7 @@ import {
   isWeekend,
   dowName,
   RunLog,
-  DhanData,
+  createData,
   isExpiryDay,
   prevTradingDay,
 } from "./backtest.service.js";
@@ -36,7 +36,7 @@ function legReport(leg) {
 export async function runDays(input, SimClass, label, hooks = {}) {
   const started = Date.now();
   const log = new RunLog();
-  const dh = new DhanData({ clientId: input.clientId, accessToken: input.accessToken, log });
+  const dh = createData(input, log);
 
   log.info(`${label} backtest ${input.fromDate} -> ${input.toDate}`);
 
@@ -54,7 +54,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
       meta: {
         apiCalls: dh.calls,
         durationSec: round((Date.now() - started) / 1000, 1),
-        dataSource: "Dhan /v2/charts/rollingoption (expired options, 1-min, ATM±10)",
+        dataSource: input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/rollingoption (expired options, 1-min, ATM±10)",
       },
     };
   };

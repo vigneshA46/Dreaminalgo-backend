@@ -17,6 +17,7 @@ import {
   updatePermissions,
   saveMyBacktest,
   getMySavedBacktests,
+  getMyCloudflareRange,
 } from "./backtestAccess.controller.js";
 
 const router = express.Router();
@@ -32,6 +33,7 @@ router.get("/users/search", authenticate, authorize("superadmin"), searchUsers);
 
 /* USER — allowed strategies, run one day with the platform Dhan data */
 router.get("/my/strategies", authenticate, myStrategies);
+router.get("/my/cloudflare-range", authenticate, getMyCloudflareRange);
 router.post("/my/run/:key", authenticate, runMyBacktest);
 router.post("/my/start/:key", authenticate, startMyBacktestJob);
 router.post("/my/save/:key", authenticate, saveMyBacktest);

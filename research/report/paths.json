@@ -1,0 +1,23 @@
+{
+ "equity": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/01_equity.png",
+ "monthly": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/02_monthly.png",
+ "phantom": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/03_phantom.png",
+ "example": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/04_example.png",
+ "entry": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/05_entry.png",
+ "hold": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/06_hold.png",
+ "lots": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/07_lots.png",
+ "tod": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/08_tod.png",
+ "regime": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/09_regime.png",
+ "conc": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/10_conc.png",
+ "whip": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/11_whip.png",
+ "s_target": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/12a_daylimits.png",
+ "s_sl": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/12a_daylimits.png",
+ "s_tf": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/12c_tf.png",
+ "s_ladder": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/12d_ladder.png",
+ "s_entries": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/12e_entries.png",
+ "stress": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/13_stress.png",
+ "slip": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/14_slip.png",
+ "rank": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/15_rank.png",
+ "holdout": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/16_holdout.png",
+ "equity2": "/Users/leodass/Documents/GitHub/Dreamin algo/Dreaminalgo-backend/research/report/charts/17_equity2.png"
+}
