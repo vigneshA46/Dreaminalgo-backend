@@ -84,7 +84,7 @@ export const BACKTEST_STRATEGIES = {
   },
   nifty_first_candle_line_option_buying: {
     title: "nifty_first_candle_line_option_buying",
-    description: "NIFTY option buying on 1-minute data (timeframe is an input). The first NIFTY candle's close gives ATM (shifted by the strike input) for both CE and PE, traded independently. The close of each option's first candle is its reference line. A candle closing above the line with the average price above the line and below the close buys; the entry fills at the next candle. Exit on a candle close below the line (or a tick down to the line, your choice); re-entries allowed, always 1 lot per trade. Day target / day SL can be switched on or off (points or rupees, default +8 points); all trades close at 15:20.",
+    description: "NIFTY option buying on 1-minute data (timeframe is an input). The first NIFTY candle's close gives ATM (shifted by the strike input) for both CE and PE, traded independently. The close of each option's first candle is its reference line. A candle closing above the line with the average price above the line and below the close buys; the entry fills at the next candle. Exit on a candle close below the line (or a tick down to the line, your choice); re-entries can be switched off. Inputs also cover the strike (ATM / ITM / OTM or by premium), starting lot, lot increase after losing stops, an optional trade target (fixed or recovering earlier losses) and the lot after a target. Day target / day SL can be switched on or off (points or rupees, default +8 points); all trades close at 15:20.",
     run: runNiftyFirstCandleLineBacktest,
   },
   nifty_hourly_open_close_touch: {

@@ -10,7 +10,13 @@
  *     close -> one lot, filled at the next candle's first tick. The first candle itself never triggers.
  *   - EXIT: close based = any candle closes below the line (read on the candle close, filled at the next tick);
  *     tick based = the price trades down to the line (filled on that tick). The input picks one of the two.
- *   - re-entries whenever the condition appears again; always 1 lot per trade
+ *   - re-entries whenever the condition appears again (can be switched off: one trade per side per day); with re-arm
+ *     on, a candle must first close at or below the line after the exit
+ *   - lots (per side): start lot; optional +N lots after a losing stop-loss exit (every Nth consecutive one);
+ *     the lot goes back to the reset lot after a trade-target exit
+ *   - optional trade target: fixed (points of price, or rupees) or "recover" (that amount PLUS the side's earlier
+ *     unrecovered losses of the day, in rupees)
+ *   - strike: ATM +- steps, or the strike whose premium (close of its first candle) is nearest to / above / below an LTP
  *   - day limits (each can be switched on or off): the combined CE+PE profit reaches the target, or the combined loss
  *     reaches the SL -> everything is closed, no more trades. Measured in POINTS (price points, added over both legs,
  *     lots not counted: the strategy's own "8 points") or in RUPEES (lots counted). The limit fills at the level.
@@ -35,6 +41,16 @@ export const LINE_DEFAULTS = {
   limitUnit: "points",
   dayTarget: { enabled: true, value: 8 },
   daySl: { enabled: false, value: 8 },
+  strikeMode: "offset", // offset | ltp
+  ltpMode: "nearest", // nearest | above | below
+  ltpValue: 100,
+  startLot: 1,
+  resetLot: 1, // lot after a trade-target exit
+  tradeTarget: { enabled: false, kind: "fixed", unit: "points", value: 5 },
+  reentry: true,
+  rearm: false, // after an exit, wait for a candle close at or below the line before the next entry
+  lotIncrease: { enabled: false, value: 1 },
+  lotIncreaseEvery: { enabled: false, value: 1 },
 };
 
 const toMin = (hhmm) => {
@@ -61,7 +77,56 @@ export function lineRules(raw = {}) {
   if (!TF_MINUTES.includes(timeframe)) errors.push("options.timeframe must be 1, 3, 5 or 15 (minutes)");
   const strikeIn = o.strike === undefined ? LINE_DEFAULTS.strike : o.strike;
   const strikeOffset = parseStrike(strikeIn);
-  if (strikeOffset === null) errors.push(`options.strike must be ATM, ITM1 ... ITM${MAX_ITM} or OTM1 ... OTM${MAX_OTM}`);
+  if (strikeOffset === null && String(o.strikeMode ?? "offset").toLowerCase() !== "ltp") errors.push(`options.strike must be ATM, ITM1 ... ITM${MAX_ITM} or OTM1 ... OTM${MAX_OTM}`);
+  const strikeMode = o.strikeMode === undefined ? LINE_DEFAULTS.strikeMode : String(o.strikeMode).toLowerCase();
+  if (!["offset", "ltp"].includes(strikeMode)) errors.push("options.strikeMode must be offset or ltp");
+  const ltpMode = o.ltpMode === undefined ? LINE_DEFAULTS.ltpMode : String(o.ltpMode).toLowerCase();
+  const ltpValue = o.ltpValue === undefined ? LINE_DEFAULTS.ltpValue : Number(o.ltpValue);
+  if (strikeMode === "ltp") {
+    if (!["nearest", "above", "below"].includes(ltpMode)) errors.push("options.ltpMode must be nearest, above or below");
+    if (!Number.isFinite(ltpValue) || ltpValue <= 0) errors.push("options.ltpValue must be a price above 0");
+  }
+  const whole = (name, min, max) => {
+    const v = o[name] === undefined ? LINE_DEFAULTS[name] : Number(o[name]);
+    if (!Number.isInteger(v) || v < min || v > max) errors.push(`options.${name} must be a whole number from ${min} to ${max}`);
+    return v;
+  };
+  const startLot = whole("startLot", 1, 100);
+  const resetLot = whole("resetLot", 1, 100);
+  const reentry = o.reentry === undefined ? LINE_DEFAULTS.reentry : o.reentry;
+  if (typeof reentry !== "boolean") errors.push("options.reentry must be true or false");
+  const rearm = o.rearm === undefined ? LINE_DEFAULTS.rearm : o.rearm;
+  if (typeof rearm !== "boolean") errors.push("options.rearm must be true or false");
+  const toggled = (name, min, max) => {
+    const v = o[name] === undefined ? LINE_DEFAULTS[name] : o[name];
+    if (!v || typeof v !== "object" || typeof v.enabled !== "boolean") {
+      errors.push(`options.${name} must be { enabled: true | false, value: number }`);
+      return null;
+    }
+    if (!v.enabled) return null;
+    const n = Number(v.value);
+    if (!Number.isInteger(n) || n < min || n > max) {
+      errors.push(`options.${name}.value must be a whole number from ${min} to ${max}`);
+      return null;
+    }
+    return n;
+  };
+  const lotIncrease = toggled("lotIncrease", 1, 50);
+  const lotIncreaseEvery = toggled("lotIncreaseEvery", 1, 20) ?? 1;
+  let tradeTarget = null;
+  {
+    const t = o.tradeTarget === undefined ? LINE_DEFAULTS.tradeTarget : o.tradeTarget;
+    if (!t || typeof t !== "object" || typeof t.enabled !== "boolean") errors.push("options.tradeTarget must be { enabled, kind, unit, value }");
+    else if (t.enabled) {
+      const kind = String(t.kind ?? "fixed").toLowerCase();
+      const unit = String(t.unit ?? "points").toLowerCase();
+      const value = Number(t.value);
+      if (!["fixed", "recover"].includes(kind)) errors.push("options.tradeTarget.kind must be fixed or recover");
+      else if (!["points", "mtm"].includes(unit)) errors.push("options.tradeTarget.unit must be points or mtm");
+      else if (!Number.isFinite(value) || value <= 0) errors.push("options.tradeTarget.value must be an amount above 0 when enabled");
+      else tradeTarget = { kind, unit, value };
+    }
+  }
   const slType = o.slType === undefined ? LINE_DEFAULTS.slType : String(o.slType).toLowerCase();
   if (!["close", "tick"].includes(slType)) errors.push("options.slType must be close or tick");
   const limitUnit = o.limitUnit === undefined ? LINE_DEFAULTS.limitUnit : String(o.limitUnit).toLowerCase();
@@ -83,7 +148,7 @@ export function lineRules(raw = {}) {
   const dayTarget = limit("dayTarget");
   const daySl = limit("daySl");
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
-  return { timeframe, strikeOffset, slType, limitUnit, dayTarget, daySl };
+  return { timeframe, strikeMode, strikeOffset, ltpMode, ltpValue, slType, limitUnit, dayTarget, daySl, startLot, resetLot, reentry, rearm, lotIncrease, lotIncreaseEvery, tradeTarget };
 }
 
 export const validateFirstCandleLineOptions = (options) => {
@@ -112,6 +177,7 @@ export class FirstCandleLineDaySim {
     return {
       name, strike: null, line: null, position: false, entryPrice: null, entryTime: null, entryLot: 0, entryReason: null, entrySignal: null,
       trades: 0, pnl: 0, pts: 0, ltp: 0, strikesUsed: [], firstLevels: null, maxLot: 0, pendingEntry: null, pendingExit: null,
+      lot: this.rules.startLot, armed: true, carried: 0, slStreak: 0, targetPrice: null,
     };
   }
 
@@ -138,6 +204,27 @@ export class FirstCandleLineDaySim {
     return o === null ? null : { o, h, l, c };
   }
 
+  get strikeText() {
+    const r = this.rules;
+    if (r.strikeMode !== "ltp") return strikeLabel(r.strikeOffset);
+    return `LTP ${r.ltpMode === "nearest" ? "nearest" : r.ltpMode === "above" ? "above" : "below"} ${r.ltpValue}`;
+  }
+
+  /** the strike whose premium (close of its first candle) is nearest to / just above / just below the LTP input */
+  pickByLtp(side) {
+    const tf = this.rules.timeframe;
+    const { ltpMode, ltpValue } = this.rules;
+    const rows = [];
+    for (const strike of this.data[side].keys()) {
+      const c = this.candleOf(this.data[side].get(strike), 555, 555 + tf);
+      if (c && c.c > 0) rows.push([strike, c.c]);
+    }
+    const pool = ltpMode === "above" ? rows.filter((x) => x[1] >= ltpValue) : ltpMode === "below" ? rows.filter((x) => x[1] <= ltpValue) : rows;
+    pool.sort((a, b) => a[0] - b[0]);
+    pool.sort((a, b) => Math.abs(a[1] - ltpValue) - Math.abs(b[1] - ltpValue));
+    return pool.length ? pool[0][0] : null;
+  }
+
   setup() {
     const tf = this.rules.timeframe;
     const first = this.candleOf(this.index, 555, 555 + tf);
@@ -149,8 +236,16 @@ export class FirstCandleLineDaySim {
     this.atm = Math.round(niftyClose / STEP) * STEP;
     this.niftyClose = round(niftyClose, 2);
     const n = this.rules.strikeOffset;
-    this.legs.CE.strike = this.atm - n * STEP;
-    this.legs.PE.strike = this.atm + n * STEP;
+    if (this.rules.strikeMode === "ltp") {
+      for (const side of ["CE", "PE"]) {
+        const pick = this.pickByLtp(side);
+        if (!pick) return `no ${side} strike with a premium ${this.rules.ltpMode === "nearest" ? "near" : this.rules.ltpMode} ${this.rules.ltpValue} in the first candle`;
+        this.legs[side].strike = pick;
+      }
+    } else {
+      this.legs.CE.strike = this.atm - n * STEP;
+      this.legs.PE.strike = this.atm + n * STEP;
+    }
     for (const side of ["CE", "PE"]) {
       const leg = this.legs[side];
       const c = this.candleOf(this.data[side].get(leg.strike), 555, 555 + tf);
@@ -160,7 +255,7 @@ export class FirstCandleLineDaySim {
       leg.strikesUsed.push(leg.strike);
       this.log("LEVELS", `${side} ${leg.strike} reference line ${leg.line} (close of its first ${tf}-min candle)`, { side, strike: leg.strike, line: leg.line });
     }
-    this.log("SELECT", `NIFTY first ${tf}-min candle closed ${this.niftyClose} -> ATM ${this.atm}; ${strikeLabel(n)}: CE ${this.legs.CE.strike} / PE ${this.legs.PE.strike}`);
+    this.log("SELECT", `NIFTY first ${tf}-min candle closed ${this.niftyClose} -> ATM ${this.atm}; ${this.strikeText}: CE ${this.legs.CE.strike} / PE ${this.legs.PE.strike}`);
     return null;
   }
 
@@ -190,11 +285,16 @@ export class FirstCandleLineDaySim {
     leg.position = true;
     leg.entryPrice = price;
     leg.entryTime = this.now;
-    leg.entryLot = 1; // always 1 lot
+    leg.entryLot = leg.lot;
+    const tt = this.rules.tradeTarget;
+    if (tt) {
+      const base = tt.unit === "points" ? tt.value * LOTSIZE * leg.entryLot : tt.value;
+      leg.targetPrice = price + (base + (tt.kind === "recover" ? leg.carried : 0)) / (LOTSIZE * leg.entryLot);
+    }
     leg.maxLot = Math.max(leg.maxLot, leg.entryLot);
     leg.entrySignal = signal;
     leg.entryReason = `${this.rules.timeframe}-min close ${signal.close} > line ${leg.line}, avg ${signal.avg}`;
-    this.log("ENTRY", `BUY ${leg.name} ${leg.strike} @ ${price.toFixed(2)} lot ${leg.entryLot} | ${leg.entryReason}`, { side: leg.name, strike: leg.strike, price: round(price), lot: leg.entryLot });
+    this.log("ENTRY", `BUY ${leg.name} ${leg.strike} @ ${price.toFixed(2)} lot ${leg.entryLot}${leg.targetPrice ? ` target ${leg.targetPrice.toFixed(2)}` : ""} | ${leg.entryReason}`, { side: leg.name, strike: leg.strike, price: round(price), lot: leg.entryLot });
   }
 
   exitPosition(leg, price, reason, kind) {
@@ -205,7 +305,7 @@ export class FirstCandleLineDaySim {
     this.trades.push({
       side: leg.name,
       strike: leg.strike,
-      strikeType: strikeLabel(this.rules.strikeOffset),
+      strikeType: this.strikeText,
       lot: leg.entryLot,
       quantity: leg.entryLot * LOTSIZE,
       entryTime: leg.entryTime,
@@ -223,6 +323,20 @@ export class FirstCandleLineDaySim {
       signal: { close: leg.entrySignal.close, avg: leg.entrySignal.avg, line: leg.line },
     });
     this.log("EXIT", `EXIT ${leg.name} ${leg.strike} @ ${price.toFixed(2)} | ${reason} | ${pnl.toFixed(0)}`, { side: leg.name, strike: leg.strike, price: round(price), pnl: round(pnl), exitType: kind });
+    // lot and loss bookkeeping for the next entry of this side
+    leg.carried = Math.max(0, leg.carried - pnl);
+    if (kind === "TARGET") {
+      leg.lot = this.rules.resetLot;
+      leg.slStreak = 0;
+    } else if (kind === "SL" && pnl < 0) {
+      leg.slStreak += 1;
+      if (this.rules.lotIncrease !== null && leg.slStreak % this.rules.lotIncreaseEvery === 0) leg.lot += this.rules.lotIncrease;
+    } else if (pnl >= 0) {
+      leg.slStreak = 0;
+    }
+    // re-arm: the candle that closed below the line already armed a close-based stop; a target or a tick stop waits for one
+    leg.armed = !this.rules.rearm || (kind === "SL" && this.rules.slType === "close");
+    leg.targetPrice = null;
     leg.position = false;
     leg.entryPrice = null;
     leg.entryTime = null;
@@ -268,7 +382,9 @@ export class FirstCandleLineDaySim {
     const avg = (c.o + c.h + c.l + c.c) / 4;
     if (leg.position) {
       if (this.rules.slType === "close" && c.c < leg.line) leg.pendingExit = { reason: `${tf}-min close ${round(c.c)} < line ${leg.line}` };
-    } else if (c.c > leg.line && avg > leg.line && avg < c.c) {
+    } else if (this.rules.rearm && !leg.armed) {
+      if (c.c <= leg.line) leg.armed = true; // closed back at or below the line: ready for the next entry
+    } else if (c.c > leg.line && avg > leg.line && avg < c.c && (this.rules.reentry || leg.trades === 0)) {
       leg.pendingEntry = { close: round(c.c), avg: round(avg), end: toHHMM(end) };
     }
   }
@@ -298,6 +414,9 @@ export class FirstCandleLineDaySim {
     if (leg.position && this.rules.slType === "tick" && price <= leg.line + 1e-9) {
       this.exitPosition(leg, price, `Tick ${price.toFixed(2)} <= line ${leg.line}`, "SL");
     }
+    if (leg.position && leg.targetPrice !== null && price >= leg.targetPrice - 0.001) {
+      this.exitPosition(leg, price, `Trade target ${leg.targetPrice.toFixed(2)} reached`, "TARGET");
+    }
     this.checkMtm();
   }
 
@@ -306,6 +425,7 @@ export class FirstCandleLineDaySim {
     if (!leg.position) return [];
     const out = [];
     if (this.rules.slType === "tick") out.push(leg.line);
+    if (leg.targetPrice !== null) out.push(leg.targetPrice);
     const other = this.legs[leg.name === "CE" ? "PE" : "CE"];
     const rest = this.realized(this.legs.CE) + this.realized(this.legs.PE) + this.running(other);
     const f = this.rules.limitUnit === "points" ? 1 : LOTSIZE * leg.entryLot;
@@ -435,11 +555,12 @@ export async function runNiftyFirstCandleLineBacktest(input) {
       analysis = [...head];
       if (trades.length) {
         const net = (a) => inr(a.reduce((x, t) => x + t.pnl, 0));
+        summary.tradeTargets = trades.filter((t) => t.exitType === "TARGET").length;
         const of = (k) => trades.filter((t) => t.exitType === k);
         analysis.push(`${trades.length} trades: ${of("SL").length} stopped on the ${rules.slType === "close" ? "candle close" : "tick"} below the line (net ${net(of("SL"))}), ` +
-          `${of("DAY_TARGET").length} on the day target (net ${net(of("DAY_TARGET"))}), ${of("DAY_SL").length} on the day SL (net ${net(of("DAY_SL"))}), ` +
+          `${of("TARGET").length} on the trade target (net ${net(of("TARGET"))}), ${of("DAY_TARGET").length} on the day target (net ${net(of("DAY_TARGET"))}), ${of("DAY_SL").length} on the day SL (net ${net(of("DAY_SL"))}), ` +
           `${of("FORCE").length} closed at ${DAY_END} (net ${net(of("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
-        analysis.push(`Always 1 lot per trade. Total ${summary.points} points over all trades.`);
+        analysis.push(`Lots per trade ${rules.startLot}${rules.lotIncrease !== null ? `, +${rules.lotIncrease} after ${rules.lotIncreaseEvery === 1 ? "every losing stop" : `every ${rules.lotIncreaseEvery} consecutive losing stops`}` : ""}${rules.tradeTarget ? `, back to ${rules.resetLot} after a trade target` : ""}: up to ${summary.maxLot} lots were used. Total ${summary.points} points over all trades.`);
         if (rules.dayTarget !== null || rules.daySl !== null) {
           analysis.push(`Day limits (${unitWord}): ${summary.dayLimits.target} day(s) ended at the ${rules.dayTarget === null ? "(off)" : `+${lim(rules.dayTarget)}`} target, ${summary.dayLimits.loss} at the ${rules.daySl === null ? "(off)" : `-${lim(rules.daySl)}`} SL.`);
         }
@@ -453,9 +574,13 @@ export async function runNiftyFirstCandleLineBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: LOTSIZE,
-        lots: "1 per trade",
+        lots: `start ${rules.startLot}${rules.lotIncrease !== null ? `; +${rules.lotIncrease} after ${rules.lotIncreaseEvery === 1 ? "each losing stop" : `every ${rules.lotIncreaseEvery} consecutive losing stops`}` : "; no increase"}${rules.tradeTarget ? `; reset to ${rules.resetLot} after a trade target` : ""} (CE and PE separately)`,
+        reentry: !rules.reentry ? "off (one trade per side per day)" : rules.rearm ? "allowed after the price closes back at or below the line" : "allowed",
+        tradeTarget: rules.tradeTarget ? `${rules.tradeTarget.kind === "recover" ? "recover earlier losses + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "rupees"}` : false,
         candleMinutes: rules.timeframe,
-        strike: `${strikeLabel(rules.strikeOffset)} from the close of the first ${rules.timeframe}-min NIFTY candle (nearest ${STEP})`,
+        strike: rules.strikeMode === "ltp"
+          ? `strike whose premium at the close of its first ${rules.timeframe}-min candle is ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`
+          : `${strikeLabel(rules.strikeOffset)} from the close of the first ${rules.timeframe}-min NIFTY candle (nearest ${STEP})`,
         line: `close of each option's first ${rules.timeframe}-min candle`,
         entry: "candle close above the line, average price above the line and below the close; fills at the next candle's first tick",
         stopLoss: rules.slType === "close" ? "a candle closes below the line (filled at the next tick)" : "the price trades down to the line (filled on that tick)",
