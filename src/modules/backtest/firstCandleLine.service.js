@@ -10,8 +10,7 @@
  *     close -> one lot, filled at the next candle's first tick. The first candle itself never triggers.
  *   - EXIT: close based = any candle closes below the line (read on the candle close, filled at the next tick);
  *     tick based = the price trades down to the line (filled on that tick). The input picks one of the two.
- *   - re-entries whenever the condition appears again; the lot size grows by one on every new trade, for CE and
- *     PE separately (1st trade 1 lot, 2nd trade 2 lots ...)
+ *   - re-entries whenever the condition appears again; always 1 lot per trade
  *   - day limits (each can be switched on or off): the combined CE+PE profit reaches the target, or the combined loss
  *     reaches the SL -> everything is closed, no more trades. Measured in POINTS (price points, added over both legs,
  *     lots not counted: the strategy's own "8 points") or in RUPEES (lots counted). The limit fills at the level.
@@ -191,7 +190,7 @@ export class FirstCandleLineDaySim {
     leg.position = true;
     leg.entryPrice = price;
     leg.entryTime = this.now;
-    leg.entryLot = leg.trades; // 1st trade 1 lot, 2nd 2 lots ... independently per side
+    leg.entryLot = 1; // always 1 lot
     leg.maxLot = Math.max(leg.maxLot, leg.entryLot);
     leg.entrySignal = signal;
     leg.entryReason = `${this.rules.timeframe}-min close ${signal.close} > line ${leg.line}, avg ${signal.avg}`;
@@ -433,14 +432,14 @@ export async function runNiftyFirstCandleLineBacktest(input) {
         byLot[k].pnl = round(byLot[k].pnl + t.pnl);
       }
       summary.byLot = byLot;
-      analysis = head.map((x) => x.replace("with 1 lot per trade", "with the lot size growing by one on every new trade"));
+      analysis = [...head];
       if (trades.length) {
         const net = (a) => inr(a.reduce((x, t) => x + t.pnl, 0));
         const of = (k) => trades.filter((t) => t.exitType === k);
         analysis.push(`${trades.length} trades: ${of("SL").length} stopped on the ${rules.slType === "close" ? "candle close" : "tick"} below the line (net ${net(of("SL"))}), ` +
           `${of("DAY_TARGET").length} on the day target (net ${net(of("DAY_TARGET"))}), ${of("DAY_SL").length} on the day SL (net ${net(of("DAY_SL"))}), ` +
           `${of("FORCE").length} closed at ${DAY_END} (net ${net(of("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
-        analysis.push(`The lot size grows by one on every new trade of a side: up to ${summary.maxLot} lots were used. Total ${summary.points} points over all trades.`);
+        analysis.push(`Always 1 lot per trade. Total ${summary.points} points over all trades.`);
         if (rules.dayTarget !== null || rules.daySl !== null) {
           analysis.push(`Day limits (${unitWord}): ${summary.dayLimits.target} day(s) ended at the ${rules.dayTarget === null ? "(off)" : `+${lim(rules.dayTarget)}`} target, ${summary.dayLimits.loss} at the ${rules.daySl === null ? "(off)" : `-${lim(rules.daySl)}`} SL.`);
         }
@@ -454,7 +453,7 @@ export async function runNiftyFirstCandleLineBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: LOTSIZE,
-        lots: "1, +1 on every new trade (CE and PE separately)",
+        lots: "1 per trade",
         candleMinutes: rules.timeframe,
         strike: `${strikeLabel(rules.strikeOffset)} from the close of the first ${rules.timeframe}-min NIFTY candle (nearest ${STEP})`,
         line: `close of each option's first ${rules.timeframe}-min candle`,
