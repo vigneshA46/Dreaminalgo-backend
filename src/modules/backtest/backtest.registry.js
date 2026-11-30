@@ -21,6 +21,8 @@ import {
   runNiftyHourlyRangeTouchCustomBacktest,
   runNiftyHourlyOpenCloseTouchBacktest,
 } from "./hourlyRange.service.js";
+import { runNiftyFuturesPivotVwapBacktest } from "./futuresPivotVwap.service.js";
+import { runNiftyFirstCandleLineBacktest } from "./firstCandleLine.service.js";
 
 export const BACKTEST_STRATEGIES = {
   pivot_option_buying_cum: {
@@ -71,6 +73,19 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY hourly High / Low touch strategy with your settings: 1 / 3 / 5-min candles, strike (default ITM2), day / cycle SL and profit, per-trade profit. " +
       "Exits on a candle close back through the entry line or when NIFTY touches the cycle's other line. A touch stays valid until an entry uses it; after a stop loss the same line stays armed, after a target a fresh touch is needed. No entry limit.",
     run: runNiftyHourlyRangeTouchCustomBacktest,
+  },
+  nifty_futures_pivot_vwap_option_buying: {
+    title: "nifty_futures_pivot_vwap_option_buying",
+    description:
+      "Low-budget, always 1 lot (65 qty). Signals from 5-min candles of the current-month NIFTY futures with two lines: the daily pivot P (futures' previous-day high, low, close) and the futures' intraday VWAP. " +
+      "At 09:20 the CE and PE nearest Rs. 200 are picked for the day. A close above both P and VWAP buys CE (exits on a later close below either), a close below both buys PE (exits on a later close above either). " +
+      "One overall MTM for both legs: +Rs. 3,000 or -Rs. 3,000 closes everything for the day; open trades are closed at 15:14. Runs on the Cloudflare data only (needs NIFTY futures history).",
+    run: runNiftyFuturesPivotVwapBacktest,
+  },
+  nifty_first_candle_line_option_buying: {
+    title: "nifty_first_candle_line_option_buying",
+    description: "NIFTY option buying on 1-minute data (timeframe is an input). The first NIFTY candle's close gives ATM (shifted by the strike input) for both CE and PE, traded independently. The close of each option's first candle is its reference line. A candle closing above the line with the average price above the line and below the close buys; the entry fills at the next candle. Exit on a candle close below the line (or a tick down to the line, your choice); re-entries allowed, and the lot size grows by one on every new trade of each side. Day target / day SL can be switched on or off (points or rupees, default +8 points); all trades close at 15:20.",
+    run: runNiftyFirstCandleLineBacktest,
   },
   nifty_hourly_open_close_touch: {
     title: "nifty_hourly_open_close_touch",

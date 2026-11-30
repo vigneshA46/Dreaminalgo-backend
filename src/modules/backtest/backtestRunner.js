@@ -8,6 +8,7 @@
  */
 
 import { enrichDay } from "./enrich.js";
+import { futuresForDay } from "./futures.js";
 import {
   BacktestError,
   round,
@@ -83,6 +84,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
     let index = null;
     let history = null;
     let daily = null;
+    let futures = null;
     try {
       const calls0 = dh.calls;
       dh.warm?.(day);
@@ -122,6 +124,11 @@ export async function runDays(input, SimClass, label, hooks = {}) {
         if (!dailyAll) dailyAll = await dh.indexDaily(addDays(input.fromDate, -640), input.toDate);
         daily = dailyAll.filter((r) => r.date < day).slice(-(SimClass.dailyCloses || 361));
       }
+      // strategies that read NIFTY futures candles: today's contract and the previous trading day of the same contract
+      if (SimClass.needsFutures) {
+        futures = await futuresForDay(dh, day);
+        if (!futures.today) throw new BacktestError(`No NIFTY futures data for ${day}`, 404);
+      }
       if (dh.calls > calls0) log.info(`data ready (${dh.calls - calls0} API calls)`, day);
     } catch (e) {
       // token / subscription problems -> nothing else will work, stop the whole run
@@ -138,7 +145,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
 
     let sim;
     try {
-      sim = new SimClass(day, today, prev, index, { history, daily, options: input.options });
+      sim = new SimClass(day, today, prev, index, { history, daily, futures, options: input.options });
       const err = sim.run();
       if (err) {
         days.push({ ...rec, status: "skipped", message: err });

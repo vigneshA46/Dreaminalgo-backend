@@ -11,14 +11,16 @@ import * as emaRejectionService from "./emaSupertrendRejection.service.js";
 import * as supertrendEma1minService from "./supertrendEma1min.service.js";
 import * as pivotCumService from "./pivotCumulative.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
+import * as futuresPvService from "./futuresPivotVwap.service.js";
+import * as firstLineService from "./firstCandleLine.service.js";
 import { startJob, getJob, cancelJob, getJobCharts } from "./backtestJobs.js";
-import { assertCloudflareRange, cloudflareRange } from "./cloudflareData.js";
+import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "./cloudflareData.js";
 import { withAnalytics } from "./analytics.js";
 
 // GET /api/backtest/cloudflare-range -> { from, to } the dates the Cloudflare data covers
 export const cloudflareRangeHandler = async (req, res) => {
   try {
-    res.status(200).json({ success: true, ...(await cloudflareRange()) });
+    res.status(200).json({ success: true, ...(await cloudflareRange()), futures: await cloudflareFuturesRange() });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -101,6 +103,12 @@ export const niftyEmaSupertrendRejection = runBacktest(emaRejectionService.runNi
 // POST /api/backtest/nifty_supertrend_ema_buying_1min   options: { timeframe, dayTarget, daySl }
 export const niftySupertrendEmaBuying1min = runBacktest(supertrendEma1minService.runNiftySupertrendEmaBuying1minBacktest);
 
+// POST /api/backtest/nifty_futures_pivot_vwap_option_buying   (no options; Cloudflare data only: body dataSource "cloudflare")
+export const niftyFuturesPivotVwap = runBacktest(futuresPvService.runNiftyFuturesPivotVwapBacktest);
+
+// POST /api/backtest/nifty_first_candle_line_option_buying   options: { timeframe, strike, slType, limitUnit, dayTarget, daySl }
+export const niftyFirstCandleLine = runBacktest(firstLineService.runNiftyFirstCandleLineBacktest);
+
 // POST /api/backtest/nifty_sd_fib_buy_above_st   (no options)
 export const niftySdFibBuyAboveSt = runBacktest(sdFibService.runNiftySdFibBuyAboveStBacktest);
 
@@ -110,6 +118,8 @@ export const niftySdFibBuyAboveSt = runBacktest(sdFibService.runNiftySdFibBuyAbo
 const RANGE_JOBS = {
   nifty_option_level_breakout: { run: levelBreakoutService.runNiftyOptionLevelBreakoutBacktest, validate: levelBreakoutService.validateLevelBreakoutOptions },
   nifty_sd_fib_buy_above_st: { run: sdFibService.runNiftySdFibBuyAboveStBacktest, validate: sdFibService.validateSdFibOptions },
+  nifty_first_candle_line_option_buying: { run: firstLineService.runNiftyFirstCandleLineBacktest, validate: firstLineService.validateFirstCandleLineOptions },
+  nifty_futures_pivot_vwap_option_buying: { run: futuresPvService.runNiftyFuturesPivotVwapBacktest, validate: futuresPvService.validateFuturesPivotVwapOptions },
   pivot_option_buying_cum: { run: pivotCumService.runPivotOptionBuyingCumRangeBacktest, validate: pivotCumService.validateCumOptions },
   nifty_hourly_range_touch_custom: { run: hourlyRangeService.runNiftyHourlyRangeTouchCustomBacktest, validate: hourlyRangeService.validateCustomOptions },
   nifty_hourly_open_close_touch: { run: hourlyRangeService.runNiftyHourlyOpenCloseTouchBacktest, validate: hourlyRangeService.validateCustomOptions },
@@ -162,6 +172,12 @@ export const startSupertrendEma1minJob = startRangeJob("nifty_supertrend_ema_buy
 
 // POST /api/backtest/pivot_option_buying_cum/start
 export const startPivotCumJob = startRangeJob("pivot_option_buying_cum");
+
+// POST /api/backtest/nifty_futures_pivot_vwap_option_buying/start
+export const startFuturesPivotVwapJob = startRangeJob("nifty_futures_pivot_vwap_option_buying");
+
+// POST /api/backtest/nifty_first_candle_line_option_buying/start
+export const startFirstCandleLineJob = startRangeJob("nifty_first_candle_line_option_buying");
 
 // POST /api/backtest/nifty_sd_fib_buy_above_st/start
 export const startSdFibJob = startRangeJob("nifty_sd_fib_buy_above_st");

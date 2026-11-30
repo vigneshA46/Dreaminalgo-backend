@@ -267,6 +267,11 @@ class DhanData {
     return out;
   }
 
+  /** NIFTY futures history: not served by Dhan's APIs the way options are, so the futures strategies run on the Cloudflare data */
+  async futuresDay() {
+    throw new BacktestError("NIFTY futures history is only available from the Cloudflare data - switch it on", 400);
+  }
+
   async fetchSeries(day, code, offset, opt) {
     const body = {
       exchangeSegment: "NSE_FNO",

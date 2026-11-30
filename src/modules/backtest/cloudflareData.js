@@ -119,6 +119,8 @@ export async function getManifest() {
     options: new Set(m.options || []),
     nextExpiry: new Set(m.nextExpiry || []),
     index: new Set(m.index || []),
+    futures: new Set(m.futures || []),
+    futuresNext: new Set(m.futuresNext || []),
     first: (m.options || [])[0] || null,
     last: (m.options || [])[(m.options || []).length - 1] || null,
     updatedAt: m.updatedAt || null,
@@ -131,6 +133,23 @@ export async function getManifest() {
 export async function cloudflareRange() {
   const m = await getManifest();
   return { from: m.first, to: m.last, updatedAt: m.updatedAt };
+}
+
+/** the dates the stored NIFTY futures cover (for the futures strategies); null when none are stored */
+export async function cloudflareFuturesRange() {
+  const m = await getManifest();
+  const list = [...m.futures].sort();
+  return list.length ? { from: list[0], to: list[list.length - 1] } : null;
+}
+
+/** throws BacktestError(400) when the requested dates are outside the stored futures data */
+export async function assertFuturesRange(fromDate, toDate) {
+  const r = await cloudflareFuturesRange();
+  if (!r) throw new BacktestError("This strategy needs NIFTY futures history, which is not stored yet", 400, ["No NIFTY futures data in the Cloudflare bucket yet"]);
+  const firstUsable = addDays(r.from, 4); // the previous trading day's contract data is needed for the pivot
+  if (fromDate < firstUsable || toDate > r.to) {
+    throw new BacktestError("Dates are outside the stored futures data", 400, [`NIFTY futures data is available from ${firstUsable} to ${r.to}`]);
+  }
 }
 
 /** throws BacktestError(400) when the requested dates are outside the Cloudflare data */
@@ -197,6 +216,28 @@ export class CloudflareData {
       for (const side of ["CE", "PE"]) {
         for (const [strike, bars] of Object.entries(raw[side] || {})) out[side].set(Number(strike), bars);
       }
+    }
+    this.mem.set(key, out);
+    return out;
+  }
+
+  /** NIFTY futures day (see futures.js), null on a market holiday; code 2 = next contract */
+  async futuresDay(day, code = 1) {
+    const key = `${day}_fut${code}`;
+    if (this.mem.has(key)) return this.mem.get(key);
+    if (isWeekend(day)) return null;
+    const m = await getManifest();
+    const listed = (code === 2 ? m.futuresNext : m.futures).has(day);
+    let out = null;
+    if (listed) {
+      const gz = await this.file(`fut_${day}_c${code}.json.gz`);
+      if (gz) {
+        const raw = await parse(gz);
+        out = { expiry: raw.expiry || null, bars: raw.bars || raw };
+      }
+    } else if (code === 1) {
+      const opt = await this.day(day, 1); // a market holiday has no futures either
+      if (!opt.holiday) throw new BacktestError(`No Cloudflare futures data for ${day}`, 404);
     }
     this.mem.set(key, out);
     return out;

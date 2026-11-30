@@ -10,9 +10,11 @@ import { validateLevelBreakoutOptions } from "../backtest/levelBreakout.service.
 import { validateSdFibOptions } from "../backtest/sdFibBuyAbove.service.js";
 import { validateCumOptions } from "../backtest/pivotCumulative.service.js";
 import { validateSt1mOptions } from "../backtest/supertrendEma1min.service.js";
+import { validateFuturesPivotVwapOptions } from "../backtest/futuresPivotVwap.service.js";
+import { validateFirstCandleLineOptions } from "../backtest/firstCandleLine.service.js";
 import { startJob, getJob, cancelJob, stashResult, getSaveSource, getJobCharts } from "../backtest/backtestJobs.js";
 import { saveRun, readSaved } from "./backtestSaved.service.js";
-import { assertCloudflareRange, cloudflareRange } from "../backtest/cloudflareData.js";
+import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "../backtest/cloudflareData.js";
 
 const fail = (res, err) => {
   const status = err instanceof BacktestError ? err.status : 500;
@@ -116,6 +118,8 @@ const RANGE_VALIDATORS = {
   nifty_ema_supertrend_option_buying: validateEmaStOptions,
   nifty_ema_supertrend_rejection_option_buying: validateEmaStRejectionOptions,
   nifty_supertrend_ema_buying_1min: validateSt1mOptions,
+  nifty_first_candle_line_option_buying: validateFirstCandleLineOptions,
+  nifty_futures_pivot_vwap_option_buying: validateFuturesPivotVwapOptions,
 };
 const RANGE_KEYS = new Set(Object.keys(RANGE_VALIDATORS));
 const MAX_USER_RANGE_DAYS = 31;
@@ -255,7 +259,7 @@ export const getMyCloudflareRange = async (req, res) => {
   try {
     const mine = await service.myStrategiesService(req.user.id);
     if (!mine.some((s) => s.can_cloudflare)) return res.status(403).json({ success: false, message: "You don't have access to the Cloudflare data" });
-    res.status(200).json({ success: true, ...(await cloudflareRange()) });
+    res.status(200).json({ success: true, ...(await cloudflareRange()), futures: await cloudflareFuturesRange() });
   } catch (err) {
     fail(res, err);
   }
