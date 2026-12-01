@@ -445,64 +445,74 @@ class BearishBreakoutDaySim {
 // RUNNER
 // =========================
 
+/** these strategies have no settings: the check only exists so the job / access routes can treat them like the others */
+export const validateBearishBreakoutOptions = () => {};
+
 export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
-  const run = await runDays(input, BearishBreakoutDaySim, "bearish breakout");
+  const assemble = (run) => {
 
-  for (const d of run.days.filter((x) => x.status === "ok")) {
-    for (const side of ["CE", "PE"]) {
-      d[side.toLowerCase()].trails = d.trades.filter((t) => t.side === side && t.exitType === "TRAIL").length;
+    for (const d of run.days.filter((x) => x.status === "ok")) {
+      for (const side of ["CE", "PE"]) {
+        d[side.toLowerCase()].trails = d.trades.filter((t) => t.side === side && t.exitType === "TRAIL").length;
+      }
+      d.trails = d.ce.trails + d.pe.trails;
     }
-    d.trails = d.ce.trails + d.pe.trails;
-  }
 
-  const sum = summarize(run.days, LOTS);
-  let analysis = ["No traded days in this range."];
-  let summary = null;
-  if (sum) {
-    const { trades, head, tail } = sum;
-    summary = { ...sum.summary };
-    delete summary.byPivot;
-    analysis = [...head];
-    if (trades.length) {
-      const by = (k) => trades.filter((t) => t.exitType === k);
-      const sl = by("SL");
-      const tr = by("TRAIL");
-      const fo = by("FORCE");
-      const net = (a) => inr(a.reduce((s, t) => s + t.pnl, 0));
-      analysis.push(`${trades.length} trades: ${sl.length} stopped at the entry-candle low (net ${net(sl)}), ${tr.length} on the ` +
-        `Heikin Ashi trail (net ${net(tr)}), ${fo.length} squared off at 15:14 (net ${net(fo)}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+    const sum = summarize(run.days, LOTS);
+    let analysis = ["No traded days in this range."];
+    let summary = null;
+    if (sum) {
+      const { trades, head, tail } = sum;
+      summary = { ...sum.summary };
+      delete summary.byPivot;
+      analysis = [...head];
+      if (trades.length) {
+        const by = (k) => trades.filter((t) => t.exitType === k);
+        const sl = by("SL");
+        const tr = by("TRAIL");
+        const fo = by("FORCE");
+        const net = (a) => inr(a.reduce((s, t) => s + t.pnl, 0));
+        analysis.push(`${trades.length} trades: ${sl.length} stopped at the entry-candle low (net ${net(sl)}), ${tr.length} on the ` +
+          `Heikin Ashi trail (net ${net(tr)}), ${fo.length} squared off at 15:14 (net ${net(fo)}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+      }
+      const cold = run.days.filter((d) => d.status === "ok" && d.haWarmup && Object.values(d.haWarmup).some((w) => !w.used)).length;
+      if (cold) analysis.push(`${cold} day(s) had too little previous-day data to warm up Heikin Ashi, so their first candles can differ from a chart.`);
+      const gaps = run.days.filter((d) => d.status === "ok").reduce((s, d) => s + (d.dataGaps || 0), 0);
+      if (gaps) analysis.push(`Data gaps: ${gaps} minute(s) had no bar for the chosen strike, so candles there are built from fewer bars.`);
+      analysis.push(...tail.filter((x) => !x.startsWith("Best pivot")));
     }
-    const cold = run.days.filter((d) => d.status === "ok" && d.haWarmup && Object.values(d.haWarmup).some((w) => !w.used)).length;
-    if (cold) analysis.push(`${cold} day(s) had too little previous-day data to warm up Heikin Ashi, so their first candles can differ from a chart.`);
-    const gaps = run.days.filter((d) => d.status === "ok").reduce((s, d) => s + (d.dataGaps || 0), 0);
-    if (gaps) analysis.push(`Data gaps: ${gaps} minute(s) had no bar for the chosen strike, so candles there are built from fewer bars.`);
-    analysis.push(...tail.filter((x) => !x.startsWith("Best pivot")));
-  }
 
-  return {
-    success: run.success,
-    strategy: "nifty_bearish_breakout_option_buying",
-    params: {
-      fromDate: input.fromDate,
-      toDate: input.toDate,
-      lotSize: LOTSIZE,
-      lots: LOTS,
-      strike: `per side, at ${STRIKE_TIME}: the lowest price at or above ${TARGET_PRICE} (open of the ${STRIKE_TIME} bar), fixed all day, nearest weekly expiry`,
-      entryCandleMinutes: ENTRY_CANDLE_MIN,
-      trackCandleMinutes: TRACK_CANDLE_MIN,
-      entryBuffer: ENTRY_BUFFER,
-      initialSl: "low of the 15-min candle the entry happened in",
-      trailing: `5-min Heikin Ashi (warmed up on the previous trading day): every candle that completes after the entry moves the stop to its low - ${TRAIL_OFFSET} (up or down); the first stop is the entry candle low`,
-      trailOffset: TRAIL_OFFSET,
-      reentry: "a fresh bearish 15-min candle that starts after the exit, then a tick above its high + 4",
-      tradeStart: TRADE_START,
-      tradeEnd: TRADE_END,
-    },
-    summary,
-    analysis,
-    days: run.days,
-    errors: run.errors,
-    logs: run.logs,
-    meta: run.meta,
+    return {
+      success: run.success,
+      strategy: "nifty_bearish_breakout_option_buying",
+      params: {
+        fromDate: input.fromDate,
+        toDate: input.toDate,
+        lotSize: LOTSIZE,
+        lots: LOTS,
+        strike: `per side, at ${STRIKE_TIME}: the lowest price at or above ${TARGET_PRICE} (open of the ${STRIKE_TIME} bar), fixed all day, nearest weekly expiry`,
+        entryCandleMinutes: ENTRY_CANDLE_MIN,
+        trackCandleMinutes: TRACK_CANDLE_MIN,
+        entryBuffer: ENTRY_BUFFER,
+        initialSl: "low of the 15-min candle the entry happened in",
+        trailing: `5-min Heikin Ashi (warmed up on the previous trading day): every candle that completes after the entry moves the stop to its low - ${TRAIL_OFFSET} (up or down); the first stop is the entry candle low`,
+        trailOffset: TRAIL_OFFSET,
+        reentry: "a fresh bearish 15-min candle that starts after the exit, then a tick above its high + 4",
+        tradeStart: TRADE_START,
+        tradeEnd: TRADE_END,
+      },
+      summary,
+      analysis,
+      days: run.days,
+      errors: run.errors,
+      logs: run.logs,
+      meta: run.meta,
+    };
   };
+
+  const run = await runDays(input, BearishBreakoutDaySim, "bearish breakout", { assemble });
+  const out = assemble(run);
+  if (run.cancelled) out.cancelled = true;
+  if (input.onUpdate) input.onUpdate({ result: out, progress: { done: run.doneDays, total: run.totalDays, date: null } });
+  return out;
 }

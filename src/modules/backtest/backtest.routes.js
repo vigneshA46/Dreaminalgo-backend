@@ -1,7 +1,7 @@
 import express from "express";
 import authenticate from "../../middlewares/authenticate.js";
 import authorize from "../../middlewares/authorize.js";
-import { pivotOptionBuyingCum, niftyOptionPivotBuffer, niftyOptionPivotFixedTarget, niftyOptionLevelBreakout, niftyHourlyRangeTouch, niftyHourlyRangeTouch1m, niftyHourlyRangeTouchCustom, niftyHourlyOpenCloseTouch, startHourlyOpenCloseJob, cloudflareRangeHandler, niftyBearishBreakoutOptionBuying, niftyHullMaOptionBuying, niftyEmaCrossoverRetest, niftyEmaSupertrend, niftyEmaSupertrendRejection, niftySupertrendEmaBuying1min, startSupertrendEma1minJob, startPivotCumJob, niftySdFibBuyAboveSt, startSdFibJob, niftyFuturesPivotVwap, startFuturesPivotVwapJob, niftyFirstCandleLine, startFirstCandleLineJob, niftyRsiEmaCrossover, startRsiEmaJob, startLevelBreakoutJob, startHourlyCustomJob, startHullMaJob, startEmaRetestJob, startEmaSupertrendJob, startEmaRejectionJob, getBacktestJob, getBacktestJobCharts, cancelBacktestJob } from "./backtest.controller.js";
+import { pivotOptionBuyingCum, niftyOptionPivotBuffer, niftyOptionPivotFixedTarget, niftyOptionLevelBreakout, niftyHourlyRangeTouch, niftyHourlyRangeTouch1m, niftyHourlyRangeTouchCustom, niftyHourlyOpenCloseTouch, startHourlyOpenCloseJob, cloudflareRangeHandler, niftyBearishBreakoutOptionBuying, niftyHullMaOptionBuying, niftyEmaCrossoverRetest, niftyEmaSupertrend, niftyEmaSupertrendRejection, niftySupertrendEmaBuying1min, startSupertrendEma1minJob, startPivotCumJob, niftySdFibBuyAboveSt, startSdFibJob, niftyFuturesPivotVwap, startFuturesPivotVwapJob, niftyFirstCandleLine, startFirstCandleLineJob, startPivotBufferJob, startPivotFixedTargetJob, startHourlyRangeJob, startHourlyRange1mJob, startBearishBreakoutJob, niftyRsiEmaCrossover, startRsiEmaJob, startLevelBreakoutJob, startHourlyCustomJob, startHullMaJob, startEmaRetestJob, startEmaSupertrendJob, startEmaRejectionJob, getBacktestJob, getBacktestJobCharts, cancelBacktestJob } from "./backtest.controller.js";
 
 const router = express.Router();
 
@@ -37,6 +37,11 @@ router.post("/nifty_sd_fib_buy_above_st", niftySdFibBuyAboveSt);
 router.post("/nifty_hourly_range_touch_custom/start", startHourlyCustomJob);
 router.post("/nifty_hourly_open_close_touch/start", startHourlyOpenCloseJob);
 router.post("/nifty_first_candle_line_option_buying/start", startFirstCandleLineJob);
+router.post("/nifty_option_pivot_buffer/start", startPivotBufferJob);
+router.post("/nifty_option_pivot_fixed_target/start", startPivotFixedTargetJob);
+router.post("/nifty_hourly_range_touch/start", startHourlyRangeJob);
+router.post("/nifty_hourly_range_touch_1m/start", startHourlyRange1mJob);
+router.post("/nifty_bearish_breakout_option_buying/start", startBearishBreakoutJob);
 router.post("/nifty_rsi_ema_crossover_option_buying/start", startRsiEmaJob);
 router.post("/nifty_futures_pivot_vwap_option_buying/start", startFuturesPivotVwapJob);
 router.post("/nifty_hull_ma_option_buying/start", startHullMaJob);

@@ -108,7 +108,13 @@ const running = new Set();
 
 // strategies where a user may pick a date range (everything else: one day), capped to protect the platform's Dhan quota
 // strategies a user may run over a date range (as a background job), with their option checks
+const noOptions = () => {}; // strategies without settings
 const RANGE_VALIDATORS = {
+  nifty_option_pivot_buffer: noOptions,
+  nifty_option_pivot_fixed_target: noOptions,
+  nifty_hourly_range_touch: noOptions,
+  nifty_hourly_range_touch_1m: noOptions,
+  nifty_bearish_breakout_option_buying: noOptions,
   nifty_option_level_breakout: validateLevelBreakoutOptions,
   nifty_sd_fib_buy_above_st: validateSdFibOptions,
   pivot_option_buying_cum: validateCumOptions,

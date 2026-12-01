@@ -237,43 +237,53 @@ class PivotBufferDaySim extends DaySim {
 // RUNNER
 // =========================
 
+/** these strategies have no settings: the check only exists so the job / access routes can treat them like the others */
+export const validatePivotBufferOptions = () => {};
+
 export async function runNiftyOptionPivotBufferBacktest(input) {
-  const run = await runDays(input, PivotBufferDaySim, "pivot buffer");
-  const sum = summarize(run.days, LOTS);
+  const assemble = (run) => {
+    const sum = summarize(run.days, LOTS);
 
-  let analysis = ["No traded days in this range."];
-  if (sum) {
-    const { summary, trades, head, tail } = sum;
-    analysis = [...head];
-    if (trades.length) {
-      analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the target. Target is 30% of the pivot gap above entry ` +
-        `while the SL sits 25% of the gap below entry, so wins are slightly bigger than losses before any slippage ` +
-        `(avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}).`);
+    let analysis = ["No traded days in this range."];
+    if (sum) {
+      const { summary, trades, head, tail } = sum;
+      analysis = [...head];
+      if (trades.length) {
+        analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the target. Target is 30% of the pivot gap above entry ` +
+          `while the SL sits 25% of the gap below entry, so wins are slightly bigger than losses before any slippage ` +
+          `(avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}).`);
+      }
+      analysis.push(...tail);
     }
-    analysis.push(...tail);
-  }
 
-  return {
-    success: run.success,
-    strategy: "nifty_option_pivot_buffer",
-    params: {
-      fromDate: input.fromDate,
-      toDate: input.toDate,
-      lotSize: LOTSIZE,
-      lots: LOTS,
-      targetLtp: TARGET_LTP,
-      rollRange: [ROLL_LOWER, ROLL_UPPER],
-      pickRange: [PICK_MIN, PICK_MAX],
-      bufferPctOfGap: BUFFER_PCT * 100,
-      targetPctOfGap: TARGET_PCT * 100,
-      stopLoss: "tick back at the armed pivot",
-      tradeWindow: [TRADE_START, TRADE_END],
-    },
-    summary: sum?.summary || null,
-    analysis,
-    days: run.days,
-    errors: run.errors,
-    logs: run.logs,
-    meta: run.meta,
+    return {
+      success: run.success,
+      strategy: "nifty_option_pivot_buffer",
+      params: {
+        fromDate: input.fromDate,
+        toDate: input.toDate,
+        lotSize: LOTSIZE,
+        lots: LOTS,
+        targetLtp: TARGET_LTP,
+        rollRange: [ROLL_LOWER, ROLL_UPPER],
+        pickRange: [PICK_MIN, PICK_MAX],
+        bufferPctOfGap: BUFFER_PCT * 100,
+        targetPctOfGap: TARGET_PCT * 100,
+        stopLoss: "tick back at the armed pivot",
+        tradeWindow: [TRADE_START, TRADE_END],
+      },
+      summary: sum?.summary || null,
+      analysis,
+      days: run.days,
+      errors: run.errors,
+      logs: run.logs,
+      meta: run.meta,
+    };
   };
+
+  const run = await runDays(input, PivotBufferDaySim, "pivot buffer", { assemble });
+  const out = assemble(run);
+  if (run.cancelled) out.cancelled = true;
+  if (input.onUpdate) input.onUpdate({ result: out, progress: { done: run.doneDays, total: run.totalDays, date: null } });
+  return out;
 }

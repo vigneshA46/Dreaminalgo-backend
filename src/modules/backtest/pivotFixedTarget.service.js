@@ -128,46 +128,56 @@ class PivotFixedTargetDaySim extends DaySim {
 // RUNNER
 // =========================
 
+/** these strategies have no settings: the check only exists so the job / access routes can treat them like the others */
+export const validatePivotFixedTargetOptions = () => {};
+
 export async function runNiftyOptionPivotFixedTargetBacktest(input) {
-  const run = await runDays(input, PivotFixedTargetDaySim, "pivot fixed target");
-  const sum = summarize(run.days, LOTS);
+  const assemble = (run) => {
+    const sum = summarize(run.days, LOTS);
 
-  let analysis = ["No traded days in this range."];
-  if (sum) {
-    const { summary, trades, head, tail } = sum;
-    analysis = [...head];
-    if (trades.length) {
-      const tickEntries = trades.filter((t) => t.entryReason.startsWith("Tick")).length;
-      analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the +${TARGET_POINTS} target ` +
-        `(avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}). The only stop is a candle close below the pivot, ` +
-        `so a loss can be bigger than the fixed ${TARGET_POINTS}-point win.`);
-      analysis.push(`${tickEntries} of ${trades.length} entries came from the pivot + ${TICK_ENTRY_POINTS} tick rule, ` +
-        `${trades.length - tickEntries} from the candle-close rule.`);
+    let analysis = ["No traded days in this range."];
+    if (sum) {
+      const { summary, trades, head, tail } = sum;
+      analysis = [...head];
+      if (trades.length) {
+        const tickEntries = trades.filter((t) => t.entryReason.startsWith("Tick")).length;
+        analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the +${TARGET_POINTS} target ` +
+          `(avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}). The only stop is a candle close below the pivot, ` +
+          `so a loss can be bigger than the fixed ${TARGET_POINTS}-point win.`);
+        analysis.push(`${tickEntries} of ${trades.length} entries came from the pivot + ${TICK_ENTRY_POINTS} tick rule, ` +
+          `${trades.length - tickEntries} from the candle-close rule.`);
+      }
+      analysis.push(...tail);
     }
-    analysis.push(...tail);
-  }
 
-  return {
-    success: run.success,
-    strategy: "nifty_option_pivot_fixed_target",
-    params: {
-      fromDate: input.fromDate,
-      toDate: input.toDate,
-      lotSize: LOTSIZE,
-      lots: LOTS,
-      targetLtp: TARGET_LTP,
-      rollRange: [ROLL_LOWER, ROLL_UPPER],
-      pickRange: [PICK_MIN, PICK_MAX],
-      targetPoints: TARGET_POINTS,
-      tickEntryPoints: TICK_ENTRY_POINTS,
-      stopLoss: "1-min candle close below the entry pivot",
-      tradeWindow: [TRADE_START, TRADE_END],
-    },
-    summary: sum?.summary || null,
-    analysis,
-    days: run.days,
-    errors: run.errors,
-    logs: run.logs,
-    meta: run.meta,
+    return {
+      success: run.success,
+      strategy: "nifty_option_pivot_fixed_target",
+      params: {
+        fromDate: input.fromDate,
+        toDate: input.toDate,
+        lotSize: LOTSIZE,
+        lots: LOTS,
+        targetLtp: TARGET_LTP,
+        rollRange: [ROLL_LOWER, ROLL_UPPER],
+        pickRange: [PICK_MIN, PICK_MAX],
+        targetPoints: TARGET_POINTS,
+        tickEntryPoints: TICK_ENTRY_POINTS,
+        stopLoss: "1-min candle close below the entry pivot",
+        tradeWindow: [TRADE_START, TRADE_END],
+      },
+      summary: sum?.summary || null,
+      analysis,
+      days: run.days,
+      errors: run.errors,
+      logs: run.logs,
+      meta: run.meta,
+    };
   };
+
+  const run = await runDays(input, PivotFixedTargetDaySim, "pivot fixed target", { assemble });
+  const out = assemble(run);
+  if (run.cancelled) out.cancelled = true;
+  if (input.onUpdate) input.onUpdate({ result: out, progress: { done: run.doneDays, total: run.totalDays, date: null } });
+  return out;
 }

@@ -119,7 +119,13 @@ export const niftySdFibBuyAboveSt = runBacktest(sdFibService.runNiftySdFibBuyAbo
 // ---------- background date-range runs (custom hourly strategy) ----------
 
 // strategies that can run a date range as a background job: runner + option check (400 before any job starts)
+const noOptions = () => {}; // strategies without settings: nothing to check
 const RANGE_JOBS = {
+  nifty_option_pivot_buffer: { run: pivotBufferService.runNiftyOptionPivotBufferBacktest, validate: noOptions },
+  nifty_option_pivot_fixed_target: { run: pivotFixedTargetService.runNiftyOptionPivotFixedTargetBacktest, validate: noOptions },
+  nifty_hourly_range_touch: { run: hourlyRangeService.runNiftyHourlyRangeTouchBacktest, validate: noOptions },
+  nifty_hourly_range_touch_1m: { run: hourlyRangeService.runNiftyHourlyRangeTouch1mBacktest, validate: noOptions },
+  nifty_bearish_breakout_option_buying: { run: bearishBreakoutService.runNiftyBearishBreakoutOptionBuyingBacktest, validate: noOptions },
   nifty_option_level_breakout: { run: levelBreakoutService.runNiftyOptionLevelBreakoutBacktest, validate: levelBreakoutService.validateLevelBreakoutOptions },
   nifty_sd_fib_buy_above_st: { run: sdFibService.runNiftySdFibBuyAboveStBacktest, validate: sdFibService.validateSdFibOptions },
   nifty_rsi_ema_crossover_option_buying: { run: rsiEmaService.runNiftyRsiEmaCrossoverBacktest, validate: rsiEmaService.validateRsiEmaOptions },
@@ -153,6 +159,13 @@ const startRangeJob = (key) => async (req, res) => {
     });
   }
 };
+
+// POST /api/backtest/<strategy>/start for the strategies that had a single day only
+export const startPivotBufferJob = startRangeJob("nifty_option_pivot_buffer");
+export const startPivotFixedTargetJob = startRangeJob("nifty_option_pivot_fixed_target");
+export const startHourlyRangeJob = startRangeJob("nifty_hourly_range_touch");
+export const startHourlyRange1mJob = startRangeJob("nifty_hourly_range_touch_1m");
+export const startBearishBreakoutJob = startRangeJob("nifty_bearish_breakout_option_buying");
 
 // POST /api/backtest/nifty_hourly_range_touch_custom/start   same body as the plain run -> { jobId }
 export const startHourlyCustomJob = startRangeJob("nifty_hourly_range_touch_custom");
