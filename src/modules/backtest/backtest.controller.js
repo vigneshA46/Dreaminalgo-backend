@@ -13,6 +13,7 @@ import * as pivotCumService from "./pivotCumulative.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
 import * as futuresPvService from "./futuresPivotVwap.service.js";
 import * as firstLineService from "./firstCandleLine.service.js";
+import * as rsiEmaService from "./rsiEmaCrossover.service.js";
 import { startJob, getJob, cancelJob, getJobCharts } from "./backtestJobs.js";
 import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "./cloudflareData.js";
 import { withAnalytics } from "./analytics.js";
@@ -109,6 +110,9 @@ export const niftyFuturesPivotVwap = runBacktest(futuresPvService.runNiftyFuture
 // POST /api/backtest/nifty_first_candle_line_option_buying   options: { timeframe, strike, slType, limitUnit, dayTarget, daySl }
 export const niftyFirstCandleLine = runBacktest(firstLineService.runNiftyFirstCandleLineBacktest);
 
+// POST /api/backtest/nifty_rsi_ema_crossover_option_buying   options: { timeframe, strikeMode, ltpMode, ltpValue, strike, tradeTarget, tradeSl, maxTrades, limitUnit, dayTarget, daySl }
+export const niftyRsiEmaCrossover = runBacktest(rsiEmaService.runNiftyRsiEmaCrossoverBacktest);
+
 // POST /api/backtest/nifty_sd_fib_buy_above_st   (no options)
 export const niftySdFibBuyAboveSt = runBacktest(sdFibService.runNiftySdFibBuyAboveStBacktest);
 
@@ -118,6 +122,7 @@ export const niftySdFibBuyAboveSt = runBacktest(sdFibService.runNiftySdFibBuyAbo
 const RANGE_JOBS = {
   nifty_option_level_breakout: { run: levelBreakoutService.runNiftyOptionLevelBreakoutBacktest, validate: levelBreakoutService.validateLevelBreakoutOptions },
   nifty_sd_fib_buy_above_st: { run: sdFibService.runNiftySdFibBuyAboveStBacktest, validate: sdFibService.validateSdFibOptions },
+  nifty_rsi_ema_crossover_option_buying: { run: rsiEmaService.runNiftyRsiEmaCrossoverBacktest, validate: rsiEmaService.validateRsiEmaOptions },
   nifty_first_candle_line_option_buying: { run: firstLineService.runNiftyFirstCandleLineBacktest, validate: firstLineService.validateFirstCandleLineOptions },
   nifty_futures_pivot_vwap_option_buying: { run: futuresPvService.runNiftyFuturesPivotVwapBacktest, validate: futuresPvService.validateFuturesPivotVwapOptions },
   pivot_option_buying_cum: { run: pivotCumService.runPivotOptionBuyingCumRangeBacktest, validate: pivotCumService.validateCumOptions },
@@ -178,6 +183,9 @@ export const startFuturesPivotVwapJob = startRangeJob("nifty_futures_pivot_vwap_
 
 // POST /api/backtest/nifty_first_candle_line_option_buying/start
 export const startFirstCandleLineJob = startRangeJob("nifty_first_candle_line_option_buying");
+
+// POST /api/backtest/nifty_rsi_ema_crossover_option_buying/start
+export const startRsiEmaJob = startRangeJob("nifty_rsi_ema_crossover_option_buying");
 
 // POST /api/backtest/nifty_sd_fib_buy_above_st/start
 export const startSdFibJob = startRangeJob("nifty_sd_fib_buy_above_st");

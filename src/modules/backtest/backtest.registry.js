@@ -23,6 +23,7 @@ import {
 } from "./hourlyRange.service.js";
 import { runNiftyFuturesPivotVwapBacktest } from "./futuresPivotVwap.service.js";
 import { runNiftyFirstCandleLineBacktest } from "./firstCandleLine.service.js";
+import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 
 export const BACKTEST_STRATEGIES = {
   pivot_option_buying_cum: {
@@ -86,6 +87,12 @@ export const BACKTEST_STRATEGIES = {
     title: "nifty_first_candle_line_option_buying",
     description: "NIFTY option buying on 1-minute data (timeframe is an input). The first NIFTY candle's close gives ATM (shifted by the strike input) for both CE and PE, traded independently. The close of each option's first candle is its reference line. A candle closing above the line with the average price above the line and below the close buys; the entry fills at the next candle. Exit on a candle close below the line (or a tick down to the line, your choice); re-entries can be switched off. Inputs also cover the strike (ATM / ITM / OTM or by premium), starting lot, lot increase after losing stops, an optional trade target (fixed or recovering earlier losses) and the lot after a target. Day target / day SL can be switched on or off (points or rupees, default +8 points); all trades close at 15:20.",
     run: runNiftyFirstCandleLineBacktest,
+  },
+  nifty_rsi_ema_crossover_option_buying: {
+    title: "nifty_rsi_ema_crossover_option_buying",
+    description:
+      "NIFTY option buying, CE and PE traded independently on their own charts. At 09:16 the strike is chosen by LTP (nearest 180 by default; above / below / ATM / ITM are options). EMA 9 and EMA 21 plus RSI 14 on each option's candles (timeframe is an input): after a fresh EMA 9 over EMA 21 crossover, a candle close with RSI above 50 buys 1 lot, before the reverse crossover; one entry per crossover. Per-trade target / SL in points (default 20 / 20), trades per day, day MTM target / SL (points or rupees); all trades close at 15:14.",
+    run: runNiftyRsiEmaCrossoverBacktest,
   },
   nifty_hourly_open_close_touch: {
     title: "nifty_hourly_open_close_touch",
