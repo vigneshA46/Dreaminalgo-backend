@@ -1,7 +1,7 @@
 import express from "express";
 import authenticate from "../../middlewares/authenticate.js";
 import authorize from "../../middlewares/authorize.js";
-import { pivotOptionBuyingCum, niftyOptionPivotBuffer, niftyOptionPivotFixedTarget, niftyOptionLevelBreakout, niftyHourlyRangeTouch, niftyHourlyRangeTouch1m, niftyHourlyRangeTouchCustom, niftyHourlyOpenCloseTouch, startHourlyOpenCloseJob, cloudflareRangeHandler, niftyBearishBreakoutOptionBuying, niftyHullMaOptionBuying, niftyEmaCrossoverRetest, niftyEmaSupertrend, niftyEmaSupertrendRejection, niftySupertrendEmaBuying1min, startSupertrendEma1minJob, startPivotCumJob, niftySdFibBuyAboveSt, startSdFibJob, niftyFuturesPivotVwap, startFuturesPivotVwapJob, niftyFirstCandleLine, startFirstCandleLineJob, startPivotBufferJob, startPivotFixedTargetJob, startHourlyRangeJob, startHourlyRange1mJob, startBearishBreakoutJob, niftyRsiEmaCrossover, startRsiEmaJob, startLevelBreakoutJob, startHourlyCustomJob, startHullMaJob, startEmaRetestJob, startEmaSupertrendJob, startEmaRejectionJob, getBacktestJob, getBacktestJobCharts, cancelBacktestJob } from "./backtest.controller.js";
+import { pivotOptionBuyingCum, niftyOptionPivotBuffer, niftyOptionPivotFixedTarget, niftyOptionLevelBreakout, niftyHourlyRangeTouch, niftyHourlyRangeTouch1m, niftyHourlyRangeTouchCustom, niftyHourlyOpenCloseTouch, startHourlyOpenCloseJob, cloudflareRangeHandler, niftyBearishBreakoutOptionBuying, niftyHullMaOptionBuying, niftyEmaCrossoverRetest, niftyEmaSupertrend, niftyEmaSupertrendRejection, niftySupertrendEmaBuying1min, startSupertrendEma1minJob, startPivotCumJob, niftySdFibBuyAboveSt, startSdFibJob, niftyFuturesPivotVwap, startFuturesPivotVwapJob, niftyFirstCandleLine, startFirstCandleLineJob, startPivotBufferJob, startPivotFixedTargetJob, startHourlyRangeJob, startHourlyRange1mJob, startBearishBreakoutJob, niftyRsiEmaCrossover, startRsiEmaJob, niftyRangeLinesSelling, startRangeLinesJob, startLevelBreakoutJob, startHourlyCustomJob, startHullMaJob, startEmaRetestJob, startEmaSupertrendJob, startEmaRejectionJob, getBacktestJob, getBacktestJobCharts, cancelBacktestJob } from "./backtest.controller.js";
 
 const router = express.Router();
 
@@ -24,6 +24,7 @@ router.post("/nifty_hourly_range_touch_custom", niftyHourlyRangeTouchCustom);
 router.post("/nifty_hourly_open_close_touch", niftyHourlyOpenCloseTouch);
 router.post("/nifty_first_candle_line_option_buying", niftyFirstCandleLine);
 router.post("/nifty_rsi_ema_crossover_option_buying", niftyRsiEmaCrossover);
+router.post("/nifty_range_lines_option_selling", niftyRangeLinesSelling);
 router.post("/nifty_futures_pivot_vwap_option_buying", niftyFuturesPivotVwap);
 router.post("/nifty_bearish_breakout_option_buying", niftyBearishBreakoutOptionBuying);
 router.post("/nifty_hull_ma_option_buying", niftyHullMaOptionBuying);
@@ -43,6 +44,7 @@ router.post("/nifty_hourly_range_touch/start", startHourlyRangeJob);
 router.post("/nifty_hourly_range_touch_1m/start", startHourlyRange1mJob);
 router.post("/nifty_bearish_breakout_option_buying/start", startBearishBreakoutJob);
 router.post("/nifty_rsi_ema_crossover_option_buying/start", startRsiEmaJob);
+router.post("/nifty_range_lines_option_selling/start", startRangeLinesJob);
 router.post("/nifty_futures_pivot_vwap_option_buying/start", startFuturesPivotVwapJob);
 router.post("/nifty_hull_ma_option_buying/start", startHullMaJob);
 router.post("/nifty_ema_crossover_retest_option_buying/start", startEmaRetestJob);

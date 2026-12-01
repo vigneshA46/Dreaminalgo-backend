@@ -50,7 +50,9 @@ export function dayLimitRules(raw) {
   return r;
 }
 
-const unitsOf = (rules, leg, price) => (rules.limitUnit === "points" ? price - leg.entryPrice : (price - leg.entryPrice) * LOTSIZE * leg.lot);
+// leg.dir = -1 for a sold (short) option: it gains when the price falls
+const dirOf = (leg) => (leg.dir === -1 ? -1 : 1);
+const unitsOf = (rules, leg, price) => dirOf(leg) * (rules.limitUnit === "points" ? price - leg.entryPrice : (price - leg.entryPrice) * LOTSIZE * leg.lot);
 const running = (rules, leg) => (leg.position ? unitsOf(rules, leg, leg.ltp) : 0);
 const realized = (rules, leg) => (rules.limitUnit === "points" ? leg.pts : leg.pnl);
 
@@ -75,8 +77,9 @@ export function limitLevels(rules, legs, leg) {
   const rest = realized(rules, legs.CE) + realized(rules, legs.PE) + running(rules, other);
   const f = rules.limitUnit === "points" ? 1 : LOTSIZE * leg.lot;
   const out = [];
-  if (rules.dayTarget !== null) out.push(leg.entryPrice + (rules.dayTarget - rest) / f);
-  if (rules.daySl !== null) out.push(leg.entryPrice + (-rules.daySl - rest) / f);
+  const d = dirOf(leg);
+  if (rules.dayTarget !== null) out.push(leg.entryPrice + (d * (rules.dayTarget - rest)) / f);
+  if (rules.daySl !== null) out.push(leg.entryPrice + (d * (-rules.daySl - rest)) / f);
   return out;
 }
 

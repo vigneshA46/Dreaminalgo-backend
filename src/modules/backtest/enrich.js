@@ -56,9 +56,11 @@ export function enrichDay(out, options) {
       const qty = Number(t.quantity) || LOT * (Number(t.lot) || 1);
       if (!bars || eMin === null || xMin === null || !Number.isFinite(entry) || !Number.isFinite(exit)) continue;
 
+      const sg = t.dir === -1 ? -1 : 1; // -1: a sold (short) option, the P&L runs the other way
       let hi = Math.max(entry, exit);
       let lo = Math.min(entry, exit);
       let hiAt = exit >= entry ? xMin : eMin;
+      let loAt = exit <= entry ? xMin : eMin;
       for (let m = eMin; m <= xMin; m++) {
         const b = bars[hhmm(m)];
         if (!b) continue;
@@ -66,7 +68,10 @@ export function enrichDay(out, options) {
           hi = b[1];
           hiAt = m;
         }
-        if (b[2] < lo) lo = b[2];
+        if (b[2] < lo) {
+          lo = b[2];
+          loAt = m;
+        }
       }
       const s = spotAt(eMin);
       let mny = null;
@@ -79,26 +84,28 @@ export function enrichDay(out, options) {
         const m = xMin + n;
         if (m > LAST) return null;
         const c = closeAt(bars, m);
-        return c === null ? null : r2((c - exit) * qty);
+        return c === null ? null : r2(sg * (c - exit) * qty);
       };
-      let pk = null;
+      let pk = null; // the best price for the position (highest for a buy, lowest for a sell)
       for (let m = xMin + 1; m <= Math.min(xMin + 30, LAST); m++) {
         const b = bars[hhmm(m)];
-        if (b && (pk === null || b[1] > pk)) pk = b[1];
+        if (!b) continue;
+        const v = sg === 1 ? b[1] : b[2];
+        if (pk === null || (sg === 1 ? v > pk : v < pk)) pk = v;
       }
       t.ex = {
-        mae: r2((lo - entry) * qty),
-        mfe: r2((hi - entry) * qty),
-        tm: hiAt - eMin,
+        mae: r2(sg === 1 ? (lo - entry) * qty : (entry - hi) * qty),
+        mfe: r2(sg === 1 ? (hi - entry) * qty : (entry - lo) * qty),
+        tm: (sg === 1 ? hiAt : loAt) - eMin,
         hold: xMin - eMin,
         spot: s,
         mny,
         d5: after(5),
         d15: after(15),
         d30: after(30),
-        pk: pk === null ? null : r2((pk - exit) * qty),
+        pk: pk === null ? null : r2(sg * (pk - exit) * qty),
       };
-      marks.push({ bars, eMin, xMin, entry, qty, pnl: Number(t.pnl) || 0 });
+      marks.push({ bars, eMin, xMin, entry, qty, sg, pnl: Number(t.pnl) || 0 });
     }
 
     // ----- the day: NIFTY and the running P&L -----
@@ -114,7 +121,7 @@ export function enrichDay(out, options) {
           if (m >= k.xMin) run += k.pnl;
           else if (m >= k.eMin) {
             const c = closeAt(k.bars, m);
-            if (c !== null) run += (c - k.entry) * k.qty;
+            if (c !== null) run += k.sg * (c - k.entry) * k.qty;
           }
         }
         if (run > peak) peak = run;

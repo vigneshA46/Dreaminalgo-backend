@@ -424,6 +424,7 @@ const capitalNeeded = (days) => {
       const x = toMin(t.exitTime);
       const qty = Number(t.quantity) || 65 * (Number(t.lot) || 1);
       const v = Number(t.entryPrice) * qty;
+      if (t.dir === -1) continue; // sold options need margin, not the premium: not counted here
       if (e === null || x === null || !Number.isFinite(v)) continue;
       ev.push([e, 1, v], [x, 0, -v]); // at the same minute the exit counts before the next entry
     }

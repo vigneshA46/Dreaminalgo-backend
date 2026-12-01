@@ -24,6 +24,7 @@ import {
 import { runNiftyFuturesPivotVwapBacktest } from "./futuresPivotVwap.service.js";
 import { runNiftyFirstCandleLineBacktest } from "./firstCandleLine.service.js";
 import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
+import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
   pivot_option_buying_cum: {
@@ -93,6 +94,12 @@ export const BACKTEST_STRATEGIES = {
     description:
       "NIFTY option buying, CE and PE traded independently on their own charts. At 09:16 the strike is chosen by LTP (nearest 180 by default; above / below / ATM / ITM are options). EMA 9 and EMA 21 plus RSI 14 on each option's candles (timeframe is an input): after a fresh EMA 9 over EMA 21 crossover, a candle close with RSI above 50 buys 1 lot, before the reverse crossover; one entry per crossover. Per-trade target / SL in points (default 20 / 20), trades per day, day MTM target / SL (points or rupees); all trades close at 15:14.",
     run: runNiftyRsiEmaCrossoverBacktest,
+  },
+  nifty_range_lines_option_selling: {
+    title: "nifty_range_lines_option_selling",
+    description:
+      "NIFTY option SELLING. The 5-min NIFTY candle 09:55-10:00 gives a top line (larger of open / close), a bottom line and the ATM; CE = ATM - 400 and PE = ATM + 400 (strike is an input). From 10:01 an index candle (timeframe is an input) closing above the top line (average between the line and the close) sells PE, closing below the bottom line sells CE; bought back when the index closes back over its line. Profit lock: nothing until the price falls 30 points, then SL locks 15 points and both trail in steps of 10. Day target 38 points (points or rupees, day SL optional).",
+    run: runNiftyRangeLinesSellingBacktest,
   },
   nifty_hourly_open_close_touch: {
     title: "nifty_hourly_open_close_touch",

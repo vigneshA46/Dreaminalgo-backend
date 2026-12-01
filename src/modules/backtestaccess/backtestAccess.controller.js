@@ -13,6 +13,7 @@ import { validateSt1mOptions } from "../backtest/supertrendEma1min.service.js";
 import { validateFuturesPivotVwapOptions } from "../backtest/futuresPivotVwap.service.js";
 import { validateFirstCandleLineOptions } from "../backtest/firstCandleLine.service.js";
 import { validateRsiEmaOptions } from "../backtest/rsiEmaCrossover.service.js";
+import { validateRangeLinesOptions } from "../backtest/rangeLinesSelling.service.js";
 import { startJob, getJob, cancelJob, stashResult, getSaveSource, getJobCharts } from "../backtest/backtestJobs.js";
 import { saveRun, readSaved } from "./backtestSaved.service.js";
 import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "../backtest/cloudflareData.js";
@@ -127,6 +128,7 @@ const RANGE_VALIDATORS = {
   nifty_supertrend_ema_buying_1min: validateSt1mOptions,
   nifty_first_candle_line_option_buying: validateFirstCandleLineOptions,
   nifty_rsi_ema_crossover_option_buying: validateRsiEmaOptions,
+  nifty_range_lines_option_selling: validateRangeLinesOptions,
   nifty_futures_pivot_vwap_option_buying: validateFuturesPivotVwapOptions,
 };
 const RANGE_KEYS = new Set(Object.keys(RANGE_VALIDATORS));
