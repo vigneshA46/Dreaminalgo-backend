@@ -50,7 +50,7 @@ export const BACKTEST_STRATEGIES = {
     title: "nifty_option_level_breakout",
     description:
       "NIFTY ATM CE + PE. range = prev-day (H − L) × 26.11%, buy above = open + range, targets up to T11. " +
-      "5-min close above buy above → 1 lot. The only exit is the Supertrend (10, 3) of the option's 5-min chart turning sell (square off 15:14).",
+      "5-min close above buy above → 1 lot. The only exit is the Supertrend (10, 3) of the option's 5-min chart turning sell (square off 15:14). Optional day MTM target / day SL (points or rupees) and an option-gap shift of every level.",
     run: runNiftyOptionLevelBreakoutBacktest,
   },
   nifty_hourly_range_touch: {
@@ -140,7 +140,7 @@ export const BACKTEST_STRATEGIES = {
     title: "nifty_sd_fib_buy_above_st",
     description:
       "NIFTY ATM CE + PE, each on its own chart. Levels from a one-year NIFTY daily volatility (average + 1 SD of the log returns) times the option's 09:15 open; only BUY ABOVE (0.2611 of the 1SD range) trades. " +
-      "Entry on a tick through BUY ABOVE + 8 or a 5-min close above it, with the option's Supertrend (10, 3) bullish. Only exits: Supertrend bearish on a 5-min close, and 15:14. 1 lot, re-entries allowed, no day limits.",
+      "Entry on a tick through BUY ABOVE + 8 or a 5-min close above it, with the option's Supertrend (10, 3) bullish. Only exits: Supertrend bearish on a 5-min close, and 15:14. 1 lot, re-entries allowed; optional day MTM target / day SL (points or rupees) and an option-gap shift of every level.",
     run: runNiftySdFibBuyAboveStBacktest,
   },
 };

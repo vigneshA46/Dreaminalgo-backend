@@ -16,12 +16,15 @@
  *   - Supertrend is recursive (RMA of the true range, band carry-over), so it is warmed up on the same
  *     strike's previous trading day and continues into today, like a chart does.
  *   - after an exit, a 5-min candle must close below buy above before a new entry
- *   - no daily profit / loss limit, everything closed at 15:14
+ *   - optional day MTM target / day SL (combined CE + PE, in points or rupees), off by default; optional gap shift:
+ *     every level moves by the option's gap (today's 09:15 open minus the previous close of the same strike)
+ *   - everything closed at 15:14
  */
 
 import { round, minutesBetween, LOTSIZE, TRADE_END } from "./backtest.service.js";
 import { runDays, summarize, inr } from "./backtestRunner.js";
 import { cleanCandles, optionMarkers } from "./charts.js";
+import { dayLimitRules, limitHit, limitLevels, limitParams } from "./dayLimits.js";
 
 // =========================
 // CONFIG
@@ -44,14 +47,16 @@ const toMin = (hhmm) => {
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 const bucketOf = (hhmm) => Math.floor((toMin(hhmm) - toMin("09:15")) / CANDLE_MINUTES);
 
-function calculateLevels(prevHigh, prevLow, open) {
+function calculateLevels(prevHigh, prevLow, open, gap = 0) {
   const range = (prevHigh - prevLow) * RANGE_PCT;
-  const buyAbove = open + range;
-  const sellBelow = open - range;
+  const anchor = open + gap; // the gap (signed points) moves every level
+  const buyAbove = anchor + range;
+  const sellBelow = anchor - range;
   return {
     prevHigh: round(prevHigh),
     prevLow: round(prevLow),
     open: round(open),
+    gap: round(gap),
     range: round(range),
     buyAbove: round(buyAbove),
     buyTargets: Array.from({ length: TARGET_COUNT }, (_, i) => round(buyAbove + (i + 1) * range)),
@@ -127,8 +132,9 @@ function dayCandles(bars) {
 
 class LevelBreakoutDaySim {
   static needsIndex = true;
-  constructor(day, todayData, prevData, indexBars) {
+  constructor(day, todayData, prevData, indexBars, ctx = {}) {
     this.day = day;
+    this.rules = dayLimitRules(ctx.options);
     this.index = indexBars;  // real NIFTY 1-min candles of today (from the index chart, 09:15 included)
     this.data = todayData;  // nearest expiry, today
     this.prev = prevData;   // SAME contracts, previous trading day
@@ -145,7 +151,7 @@ class LevelBreakoutDaySim {
   initLeg(name) {
     return {
       name, strike: null, strikesUsed: [], firstLevels: null, levels: null,
-      pnl: 0, ltp: 0, lot: LOTS,
+      pnl: 0, pts: 0, ltp: 0, lot: LOTS,
       position: false, entryPrice: null, entryTime: null, entryReason: null,
       targetIdx: -1,          // highest buy target touched in the open trade (-1 = none)
       st: newSt(), stRows: [], entrySt: null,   // Supertrend state, its candle rows (report), state at the entry
@@ -230,13 +236,20 @@ class LevelBreakoutDaySim {
       }
       if (!bars["09:15"]) return `no ${side} ${this.atm} bar at 09:15, today's open is unknown`;
       const open = bars["09:15"][0];
+      let gap = 0;
+      if (this.rules.gapShift) {
+        const keys = Object.keys(prevBars).filter((k) => k >= "09:15" && k <= "15:39").sort();
+        const prevClose = keys.length ? prevBars[keys[keys.length - 1]][3] : null;
+        if (!(prevClose > 0)) return `no previous-day close of ${side} ${this.atm} to measure the gap`;
+        gap = open - prevClose;
+      }
 
       leg.strike = this.atm;
       leg.strikesUsed.push(this.atm);
       this.warmSupertrend(leg, prevBars);
-      leg.levels = calculateLevels(Math.max(...pb.map((b) => b[1])), Math.min(...pb.map((b) => b[2])), open);
+      leg.levels = calculateLevels(Math.max(...pb.map((b) => b[1])), Math.min(...pb.map((b) => b[2])), open, gap);
       const L = leg.levels;
-      this.log("SELECT", `${side} ${this.atm} | prev H ${L.prevHigh} L ${L.prevLow} | open ${L.open} | range ${L.range} | ` +
+      this.log("SELECT", `${side} ${this.atm} | prev H ${L.prevHigh} L ${L.prevLow} | open ${L.open}${this.rules.gapShift ? ` gap ${L.gap >= 0 ? "+" : ""}${L.gap}` : ""} | range ${L.range} | ` +
         `buy above ${L.buyAbove} | T1 ${L.buyTargets[0]} … T11 ${L.buyTargets[TARGET_COUNT - 1]}`, {
         side, strike: this.atm, levels: L,
       });
@@ -275,6 +288,7 @@ class LevelBreakoutDaySim {
   exit(leg, price, reason, kind) {
     const tradePnl = (price - leg.entryPrice) * LOTSIZE * leg.lot;
     leg.pnl += tradePnl;
+    leg.pts += price - leg.entryPrice;
     const L = leg.levels;
     this.trades.push({
       side: leg.name,
@@ -307,10 +321,10 @@ class LevelBreakoutDaySim {
     leg.targetIdx = -1;
   }
 
-  squareOffAll(reason) {
+  squareOffAll(reason, kind = "FORCE") {
     if (this.dayClosed) return;
     for (const leg of Object.values(this.legs)) {
-      if (leg.position) this.exit(leg, leg.ltp, reason, "FORCE");
+      if (leg.position) this.exit(leg, leg.ltp, reason, kind);
       leg.tradingDisabled = true;
     }
     this.dayClosed = true;
@@ -368,13 +382,18 @@ class LevelBreakoutDaySim {
     if (leg.tradingDisabled) return;
     if (candle) this.onCandleClose(leg, candle, ltp);
     this.onTicks(leg, ltp);
+    const hit = limitHit(this.rules, this.legs);
+    if (hit) {
+      this.log("MTM", `${hit.kind === "DAY_SL" ? "DAY SL" : "DAY TARGET"} HIT (${hit.total.toFixed(2)})`);
+      this.squareOffAll(hit.reason, hit.kind);
+    }
   }
 
   // ---------- tick path ----------
 
   levelCandidates(leg) {
     if (!leg.position) return [];
-    return leg.levels.buyTargets;
+    return [...leg.levels.buyTargets, ...limitLevels(this.rules, this.legs, leg)];
   }
 
   walk(leg, a, b) {
@@ -442,10 +461,13 @@ class LevelBreakoutDaySim {
 // RUNNER
 // =========================
 
-/** nothing to choose: the strategy has no settings (validation hook for the job / access routes) */
-export const validateLevelBreakoutOptions = () => {};
+/** settings: day MTM target / day SL (points or rupees) and the gap shift; 400 before any data is loaded */
+export const validateLevelBreakoutOptions = (options) => {
+  dayLimitRules(options);
+};
 
 export async function runNiftyOptionLevelBreakoutBacktest(input) {
+  const rules = dayLimitRules(input.options);
   const assemble = (run) => {
     // Supertrend exits per leg / day
     for (const d of run.days.filter((x) => x.status === "ok")) {
@@ -472,6 +494,11 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
       }
       summary.byTargetsHit = byTargets;
 
+      const okDays = run.days.filter((d) => d.status === "ok");
+      summary.dayLimits = {
+        target: okDays.filter((d) => /^MTM \+/.test(d.closeReason)).length,
+        loss: okDays.filter((d) => /^MTM -/.test(d.closeReason)).length,
+      };
       analysis = [...head];
       if (trades.length) {
         const st = trades.filter((t) => t.exitType === "SUPERTREND");
@@ -479,6 +506,10 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         const net = (a) => inr(a.reduce((x, t) => x + t.pnl, 0));
         const reached = trades.filter((t) => t.targetsHit > 0).length;
         const best = Math.max(...trades.map((t) => t.targetsHit));
+        const dl = (k) => trades.filter((t) => t.exitType === k);
+        if (rules.dayTarget !== null || rules.daySl !== null) {
+          analysis.push(`Day limits (${rules.limitUnit}): ${summary.dayLimits.target} day(s) ended on the day target (net ${net(dl("DAY_TARGET"))}), ${summary.dayLimits.loss} on the day SL (net ${net(dl("DAY_SL"))}).`);
+        }
         analysis.push(`${trades.length} trades: ${st.length} closed when the Supertrend (${ST_PERIOD}, ${ST_FACTOR}) turned sell (net ${net(st)}), ` +
           `${fo.length} squared off at 15:14 (net ${net(fo)}). ${reached} reached at least T1 (best run: T${best}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         const sell = trades.filter((t) => t.supertrendAtEntry?.trend === "sell").length;
@@ -499,8 +530,9 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         rangePct: RANGE_PCT * 100,
         targets: TARGET_COUNT,
         candleMinutes: CANDLE_MINUTES,
-        exit: `Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on the option's ${CANDLE_MINUTES}-min chart turning sell (read on the candle close), warmed up on the previous trading day; no point stop, no target exit`,
+        exit: `Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on the option's ${CANDLE_MINUTES}-min chart turning sell (read on the candle close), warmed up on the previous trading day; no point stop, no target exit${rules.dayTarget !== null || rules.daySl !== null ? "; day limits as set" : ""}`,
         rearm: "5-min close below buy above after an exit",
+        ...limitParams(rules),
         tradeEnd: TRADE_END,
       },
       summary,
