@@ -105,7 +105,7 @@ export const BACKTEST_STRATEGIES = {
     title: "nifty_hull_ma_option_buying",
     description:
       "NIFTY Hull MA (24) on 1 / 3 / 5 / 15-min candles. From 09:30 every colour change is a signal: green buys CE, red buys PE (ATM or ITM1–ITM5), the other side is closed. " +
-      "1 lot, optional day MTM target and day MTM SL, square off 15:14.",
+      "1 lot, optional per-trade target and SL in points, optional day MTM target and day MTM SL, square off 15:14.",
     run: runNiftyHullMaOptionBuyingBacktest,
   },
   nifty_ema_crossover_retest_option_buying: {

@@ -17,6 +17,9 @@
  *   - fills: at the open of the 1-min option bar at the signal time (the first tick after the candle closed)
  *   - day MTM target / day MTM SL (realised + open P&L, optional): the open trade is closed at that exact
  *     level and nothing more is traded that day
+ *   - optional per-trade target and stop loss, in option points from the entry price (off by default): the trade is
+ *     closed at that exact price (or at the open if it gaps through) and the strategy stays flat until the next
+ *     colour change
  *   - no entries from 15:14, open trade squared off at 15:14
  */
 
@@ -41,6 +44,8 @@ export const HULL_DEFAULTS = {
   strike: "ITM1",
   dayTarget: { enabled: false, value: 5000 },
   daySl: { enabled: false, value: 3000 },
+  tradeTarget: { enabled: false, value: 20 },
+  tradeSl: { enabled: false, value: 10 },
 };
 
 const toMin = (hhmm) => {
@@ -74,8 +79,10 @@ export function hullRules(raw = {}) {
   };
   const dayTarget = limit("dayTarget");
   const daySl = limit("daySl");
+  const tradeTarget = limit("tradeTarget");
+  const tradeSl = limit("tradeSl");
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
-  return { timeframe, strikeOffset: STRIKES[strike], dayTarget, dayMaxLoss: daySl === null ? null : -daySl };
+  return { timeframe, strikeOffset: STRIKES[strike], dayTarget, dayMaxLoss: daySl === null ? null : -daySl, tradeTarget, tradeSl };
 }
 
 // =========================
@@ -243,35 +250,45 @@ class HullDaySim {
     this.log("DAY", `Trading stopped for the day: ${reason} (day P&L ${mtm.toFixed(0)})`);
   }
 
-  /** option ticks of one 1-min bar for the open trade: day MTM limits, hit at their exact price */
+  /** the per-trade stop / target, in option points from the entry (price = the tick being processed) */
+  checkTradeLimits(price) {
+    const p = this.pos;
+    if (!p) return;
+    const r = this.rules;
+    const pts = price - p.entry;
+    if (r.tradeSl !== null && pts <= -r.tradeSl + EPS) this.exit(price, `Trade SL: ${round(pts)} points (limit -${r.tradeSl})`, "TRADE_SL");
+    else if (r.tradeTarget !== null && pts >= r.tradeTarget - EPS) this.exit(price, `Trade target: +${round(pts)} points (limit +${r.tradeTarget})`, "TRADE_TARGET");
+  }
+
+  tick(price) {
+    this.ltp = price;
+    this.checkDayLimits(price);
+    if (this.pos) this.checkTradeLimits(price);
+  }
+
+  /** option ticks of one 1-min bar for the open trade: day MTM limits and the trade stop / target, each at its exact price */
   walkBar(bar) {
     const [o, h, l, c] = bar;
     const r = this.rules;
     const qty = LOTSIZE * LOTS;
     const p = this.pos;
-    const lossAt = r.dayMaxLoss === null ? null : p.entry + (r.dayMaxLoss - this.realized) / qty;
-    const profitAt = r.dayTarget === null ? null : p.entry + (r.dayTarget - this.realized) / qty;
+    const levels = [];
+    if (r.dayMaxLoss !== null) levels.push(p.entry + (r.dayMaxLoss - this.realized) / qty);
+    if (r.dayTarget !== null) levels.push(p.entry + (r.dayTarget - this.realized) / qty);
+    if (r.tradeSl !== null) levels.push(p.entry - r.tradeSl);
+    if (r.tradeTarget !== null) levels.push(p.entry + r.tradeTarget);
     const path = c >= o ? [o, l, h, c] : [o, h, l, c];
-    this.ltp = o;
-    this.checkDayLimits(o);
+    this.tick(o);
     for (let i = 0; i < path.length - 1 && this.pos; i++) {
       const a = path[i];
       const b = path[i + 1];
-      if (b < a) {
-        if (lossAt !== null && lossAt < a && lossAt > b) {
-          this.ltp = lossAt;
-          this.checkDayLimits(lossAt);
-          if (!this.pos) return;
-        }
-      } else if (b > a) {
-        if (profitAt !== null && profitAt > a && profitAt < b) {
-          this.ltp = profitAt;
-          this.checkDayLimits(profitAt);
-          if (!this.pos) return;
-        }
+      // the levels passed on this leg of the path, in the order the price meets them (a day limit wins a tie: it is listed first)
+      const hit = levels.filter((x) => (b > a ? x > a && x < b : x < a && x > b)).sort((x, y) => (b > a ? x - y : y - x));
+      for (const x of hit) {
+        this.tick(x);
+        if (!this.pos) return;
       }
-      this.ltp = b;
-      this.checkDayLimits(b);
+      this.tick(b);
     }
   }
 
@@ -385,6 +402,8 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
       d.flips = d.trades.filter((t) => t.exitType === "FLIP").length;
       d.targets = d.trades.filter((t) => t.exitType === "DAY_TARGET").length;
       d.stopLosses = d.trades.filter((t) => t.exitType === "DAY_SL").length;
+      d.tradeTargets = d.trades.filter((t) => t.exitType === "TRADE_TARGET").length;
+      d.tradeStops = d.trades.filter((t) => t.exitType === "TRADE_SL").length;
       if (input.slim) delete d.hmaCandles; // range runs: the day dropdowns do not show candles
     }
 
@@ -400,6 +419,8 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
         const by = (k) => trades.filter((t) => t.exitType === k);
         const net = (a) => inr(a.reduce((s, t) => s + t.pnl, 0));
         const parts = [`${by("FLIP").length} closed by a colour change (net ${net(by("FLIP"))})`];
+        if (by("TRADE_TARGET").length) parts.push(`${by("TRADE_TARGET").length} by the trade target (net ${net(by("TRADE_TARGET"))})`);
+        if (by("TRADE_SL").length) parts.push(`${by("TRADE_SL").length} by the trade SL (net ${net(by("TRADE_SL"))})`);
         if (by("DAY_TARGET").length) parts.push(`${by("DAY_TARGET").length} by the day target (net ${net(by("DAY_TARGET"))})`);
         if (by("DAY_SL").length) parts.push(`${by("DAY_SL").length} by the day SL (net ${net(by("DAY_SL"))})`);
         parts.push(`${by("FORCE").length} squared off at ${TRADE_END} (net ${net(by("FORCE"))})`);
@@ -425,6 +446,8 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
         signal: `from ${SIGNAL_START}: a candle close with a new colour — green buys CE, red buys PE, the other side is closed`,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
+        tradeTargetPoints: rules.tradeTarget === null ? false : rules.tradeTarget,
+        tradeSlPoints: rules.tradeSl === null ? false : rules.tradeSl,
         tradeEnd: TRADE_END,
       },
       summary,
