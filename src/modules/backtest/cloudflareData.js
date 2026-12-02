@@ -64,7 +64,7 @@ function signedHeaders(c, host, path) {
 }
 
 /** raw object bytes, or null when the object does not exist */
-async function getObject(key) {
+export async function getObject(key) {
   const c = cfg();
   if (!cloudflareConfigured()) throw new BacktestError("Cloudflare data is not configured on this server", 503);
   const url = new URL(c.endpoint);

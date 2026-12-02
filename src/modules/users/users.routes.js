@@ -85,6 +85,38 @@ router.patch(
 );
 
 
+/* Enable / disable the market charts feature for a user
+   body: { user_id, action: "activate" | "deactivate" } */
+router.patch(
+  '/market-data',
+  authenticate,
+  authorize('superadmin'),
+  async (req, res) => {
+    try {
+      const { user_id, action } = req.body;
+
+      if (!user_id || !['activate', 'deactivate'].includes(action)) {
+        return res.status(400).json({
+          success: false,
+          message: 'user_id and action ("activate" or "deactivate") are required',
+        });
+      }
+
+      const user = await userService.setMarketDataAllowed(user_id, action === 'activate');
+
+      if (!user) {
+        return res.status(404).json({ success: false, message: 'User not found' });
+      }
+
+      res.json({ success: true, message: `Market charts ${action}d`, user });
+    } catch (error) {
+      console.error('Set Market Data Error:', error);
+      res.status(500).json({ success: false, message: 'Failed to update market charts access' });
+    }
+  }
+);
+
+
 router.get(
   '/:id',
   authenticate,
