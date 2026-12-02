@@ -17,6 +17,7 @@ import { promisify } from "util";
 import pool from "../../config/db.js";
 import { getObject, cloudflareConfigured } from "../backtest/cloudflareData.js";
 import { BacktestError } from "../backtest/backtest.service.js";
+import { putGzJson, writeConfigured } from "./r2write.js";
 
 const gunzip = promisify(zlib.gunzip);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -151,52 +152,143 @@ const findExpiry = (groups, expiry) => {
 
 /* ---------- background scan: strikes available per day (search by strike) ---------- */
 
-const scans = new Map(); // index -> { building, done, total, days: Map(`${date}|${src}` -> { CE: [strikes], PE: [strikes] }), failed }
+const scans = new Map(); // index -> { building, loaded, done, total, days: Map(`${date}|${src}` -> { CE: [strikes], PE: [strikes] }), failed }
 
 function scanState(key) {
-  if (!scans.has(key)) scans.set(key, { building: false, done: 0, total: 0, days: new Map(), failed: 0 });
+  if (!scans.has(key)) scans.set(key, { building: false, loaded: false, done: 0, total: 0, days: new Map(), failed: 0 });
   return scans.get(key);
 }
 
-/** reads every stored option file once (a few minutes, in the background) and keeps only the strike lists in memory */
+const storeKey = (key, name) => `${indexCfg(key).prefix}${name}.json.gz`;
+
+/**
+ * The strikes of every stored option file, kept in one small file in the bucket (strikes.json.gz) so a restart reads ONE object
+ * instead of re-reading every day. Only days that are not in that file yet are read (new days after the daily sync) and the
+ * file is written back when something was added. Without the write key the scan stays in memory only.
+ */
 async function scanStrikes(key, m) {
   const st = scanState(key);
   if (st.building) return;
   const todo = [];
   for (const d of m.trading) todo.push({ date: d, src: "c1" });
   for (const d of m.expiries) todo.push({ date: d, src: "c2" });
-  const pending = todo.filter((t) => !st.days.has(`${t.date}|${t.src}`));
-  if (!pending.length) return;
-  st.building = true;
   st.total = todo.length;
-  st.done = todo.length - pending.length;
-  const prefix = indexCfg(key).prefix;
-  let i = 0;
-  const worker = async () => {
-    while (i < pending.length) {
-      const t = pending[i++];
+  st.building = true; // set before the first await: a second call must not start another scan
+  let added = 0;
+  const firstLoad = !st.loaded;
+  try {
+    if (!st.loaded) {
+      st.loaded = true;
       try {
-        const buf = await getObject(`${prefix}opt_${t.date}_${t.src}.json.gz`);
-        if (buf) {
-          const raw = await parseGz(buf);
-          st.days.set(`${t.date}|${t.src}`, {
-            CE: Object.keys(raw.CE || {}).map(Number),
-            PE: Object.keys(raw.PE || {}).map(Number),
-          });
-        } else st.failed += 1;
+        const buf = await getObject(storeKey(key, "strikes"));
+        if (buf) for (const [k, v] of Object.entries((await parseGz(buf)).days || {})) st.days.set(k, v);
       } catch (e) {
-        st.failed += 1;
+        console.error("[market-data] could not read strikes.json.gz:", e.message);
       }
-      st.done += 1;
-      await sleep(0); // let requests through between files
     }
-  };
-  Promise.all(Array.from({ length: 6 }, worker))
-    .catch((e) => console.error("[market-data] scan failed:", e.message))
-    .finally(() => {
-      st.building = false;
-      console.log(`[market-data] ${key}: strike scan finished (${st.days.size} files, ${st.failed} unreadable)`);
-    });
+    const pending = todo.filter((t) => !st.days.has(`${t.date}|${t.src}`));
+    st.done = todo.length - pending.length;
+    const prefix = indexCfg(key).prefix;
+    let i = 0;
+    const worker = async () => {
+      while (i < pending.length) {
+        const t = pending[i++];
+        try {
+          const buf = await getObject(`${prefix}opt_${t.date}_${t.src}.json.gz`);
+          if (buf) {
+            const raw = await parseGz(buf);
+            st.days.set(`${t.date}|${t.src}`, { CE: Object.keys(raw.CE || {}).map(Number), PE: Object.keys(raw.PE || {}).map(Number) });
+            added += 1;
+          } else st.failed += 1;
+        } catch {
+          st.failed += 1;
+        }
+        st.done += 1;
+        await sleep(0); // let requests through between files
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    if (added && writeConfigured()) {
+      const bytes = await putGzJson(storeKey(key, "strikes"), { days: Object.fromEntries(st.days) });
+      console.log(`[market-data] ${key}: strikes.json.gz saved (${st.days.size} files, ${(bytes / 1024).toFixed(0)} KB)`);
+    }
+  } catch (e) {
+    console.error("[market-data] strike scan failed:", e.message);
+  } finally {
+    st.building = false;
+    if (added || firstLoad) console.log(`[market-data] ${key}: strike index ready (${st.days.size} files, ${added} read from R2, ${st.failed} unreadable)`);
+  }
+}
+
+/* ---------- daily candles of the index: one saved file (daily.json.gz) instead of reading every day ---------- */
+
+const dailyStores = new Map(); // index -> { map: Map(date -> [date, o, h, l, c]), loaded, promise }
+
+async function readIndexDay(prefix, date) {
+  const buf = await getObject(`${prefix}idx_${date}.json.gz`);
+  if (!buf) return null;
+  const raw = await parseGz(buf);
+  const ts = Object.keys(raw).sort();
+  if (!ts.length) return null;
+  let hi = -Infinity;
+  let lo = Infinity;
+  for (const t of ts) {
+    hi = Math.max(hi, raw[t][1]);
+    lo = Math.min(lo, raw[t][2]);
+  }
+  return [date, raw[ts[0]][0], hi, lo, raw[ts.at(-1)][3]];
+}
+
+/** Map of every trading day's daily candle. Loads daily.json.gz, computes only the missing days, saves the file when it grew. */
+function ensureDaily(key, m) {
+  let ds = dailyStores.get(key);
+  if (!ds) {
+    ds = { map: new Map(), loaded: false, promise: null };
+    dailyStores.set(key, ds);
+  }
+  if (!ds.promise) {
+    ds.promise = (async () => {
+      if (!ds.loaded) {
+        ds.loaded = true;
+        try {
+          const buf = await getObject(storeKey(key, "daily"));
+          if (buf) for (const c of (await parseGz(buf)).candles || []) ds.map.set(c[0], c);
+        } catch (e) {
+          console.error("[market-data] could not read daily.json.gz:", e.message);
+        }
+      }
+      const missing = m.trading.filter((d) => !ds.map.has(d));
+      if (!missing.length) return;
+      const prefix = indexCfg(key).prefix;
+      let i = 0;
+      let added = 0;
+      const worker = async () => {
+        while (i < missing.length) {
+          const d = missing[i++];
+          try {
+            const c = await readIndexDay(prefix, d);
+            if (c) {
+              ds.map.set(d, c);
+              added += 1;
+            }
+          } catch {
+            /* unreadable day: skipped, retried on the next start */
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: 8 }, worker));
+      if (added && writeConfigured()) {
+        const candles = [...ds.map.values()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+        const bytes = await putGzJson(storeKey(key, "daily"), { candles });
+        console.log(`[market-data] ${key}: daily.json.gz saved (${candles.length} days, ${(bytes / 1024).toFixed(0)} KB)`);
+      }
+    })()
+      .catch((e) => console.error("[market-data] daily build failed:", e.message))
+      .finally(() => {
+        ds.promise = null;
+      });
+  }
+  return ds.promise.then(() => ds.map);
 }
 
 /* ---------- public API ---------- */
@@ -210,6 +302,11 @@ export async function listIndices() {
       m = await getManifest(key);
     } catch (e) {
       error = e.message;
+    }
+    if (m?.trading.length) {
+      // warm the saved files in the background so searching and the daily view are ready when the user needs them
+      scanStrikes(key, m).catch(() => {});
+      ensureDaily(key, m).catch(() => {});
     }
     out.push({
       key,
@@ -349,43 +446,20 @@ export async function indexChart(key, date) {
   const bars = Object.keys(raw)
     .sort()
     .map((t) => [t, ...raw[t]]);
-  return { index: key, label: INDICES[key].label, date, bars };
+  return { index: key, label: INDICES[key].label, date, last: m.trading.at(-1), bars };
 }
 
-/** daily candles of the index (open of the first, close of the last 1-minute bar), built from the idx files of the range */
-const dailyCache = new Map(); // `${index}|${date}` -> [date, o, h, l, c]
+/** daily candles of the index (open of the first, close of the last 1-minute bar) from the saved daily file */
 export async function indexDaily(key, { from, to }) {
   const m = await needManifest(key);
   const last = m.trading.at(-1);
   const toD = to && /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : last;
-  let fromD = from && /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : null;
+  const fromD = from && /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : null;
   let dates = m.trading.filter((d) => d <= toD && (!fromD || d >= fromD));
   if (!fromD) dates = dates.slice(-120);
   if (dates.length > 500) throw bad("Pick a range of at most 500 trading days");
-  const prefix = indexCfg(key).prefix;
-  let i = 0;
-  const worker = async () => {
-    while (i < dates.length) {
-      const d = dates[i++];
-      const ck = `${key}|${d}`;
-      if (dailyCache.has(ck)) continue;
-      const buf = await getObject(`${prefix}idx_${d}.json.gz`);
-      if (!buf) continue;
-      const raw = await parseGz(buf);
-      const ts = Object.keys(raw).sort();
-      if (!ts.length) continue;
-      let hi = -Infinity;
-      let lo = Infinity;
-      for (const t of ts) {
-        hi = Math.max(hi, raw[t][1]);
-        lo = Math.min(lo, raw[t][2]);
-      }
-      dailyCache.set(ck, [d, raw[ts[0]][0], hi, lo, raw[ts.at(-1)][3]]);
-    }
-  };
-  await Promise.all(Array.from({ length: 8 }, worker));
-  const candles = dates.map((d) => dailyCache.get(`${key}|${d}`)).filter(Boolean);
-  return { index: key, label: INDICES[key].label, candles };
+  const map = await ensureDaily(key, m);
+  return { index: key, label: INDICES[key].label, candles: dates.map((d) => map.get(d)).filter(Boolean) };
 }
 
 /** 1-minute index bars of the `count` trading days that end on `to` (oldest first): the chart loads history in blocks while scrolling back */
@@ -404,5 +478,5 @@ export async function indexChartDays(key, { to, count }) {
       return { date, bars: Object.keys(raw).sort().map((t) => [t, ...raw[t]]) };
     })
   );
-  return { index: key, label: INDICES[key].label, first: m.trading[0], days: days.filter(Boolean) };
+  return { index: key, label: INDICES[key].label, first: m.trading[0], last: m.trading.at(-1), days: days.filter(Boolean) };
 }
