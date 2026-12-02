@@ -35,6 +35,7 @@ import backtestAccessRoutes from "./src/modules/backtestaccess/backtestAccess.ro
 import marketDataRoutes from "./src/modules/marketdata/marketData.routes.js"
 import { ensureMarketDataColumn } from "./src/modules/marketdata/marketData.service.js"
 import "./autoDeploy.job.js"
+import "./src/modules/jobs/marketDataSync.job.js"
 
 ensureMarketDataColumn(); // users.ismarketdataallowed (premium market charts), off by default
 
