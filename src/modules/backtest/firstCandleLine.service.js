@@ -61,14 +61,14 @@ const toMin = (hhmm) => {
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 
 /** "ATM" -> 0, "ITM2" -> 2, "OTM1" -> -1 (steps in the money), or null */
-const parseStrike = (s) => {
+export const parseStrike = (s) => {
   const m = /^(ATM|ITM(\d+)|OTM(\d+))$/.exec(String(s).toUpperCase());
   if (!m) return null;
   if (m[1] === "ATM") return 0;
   if (m[2]) return Number(m[2]) >= 1 && Number(m[2]) <= MAX_ITM ? Number(m[2]) : null;
   return Number(m[3]) >= 1 && Number(m[3]) <= MAX_OTM ? -Number(m[3]) : null;
 };
-const strikeLabel = (n) => (n === 0 ? "ATM" : n > 0 ? `ITM${n}` : `OTM${-n}`);
+export const strikeLabel = (n) => (n === 0 ? "ATM" : n > 0 ? `ITM${n}` : `OTM${-n}`);
 
 /** request body "options" -> rules; throws BacktestError(400) with a list of messages */
 export function lineRules(raw = {}) {
