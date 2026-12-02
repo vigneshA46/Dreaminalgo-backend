@@ -30,3 +30,4 @@ export const optionChart = wrap((req) =>
 );
 export const indexChart = wrap((req) => service.indexChart(req.params.index, req.query.date));
 export const indexDaily = wrap((req) => service.indexDaily(req.params.index, req.query));
+export const indexDays = wrap((req) => service.indexChartDays(req.params.index, { to: req.query.to, count: req.query.count }));

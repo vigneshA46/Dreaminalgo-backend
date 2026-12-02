@@ -15,6 +15,7 @@ router.get("/:index/expiries", authenticate, requireMarketData, c.expiries);
 router.get("/:index/expiries/:expiry/strikes", authenticate, requireMarketData, c.strikes);
 router.get("/:index/option-chart", authenticate, requireMarketData, c.optionChart);
 router.get("/:index/index-chart", authenticate, requireMarketData, c.indexChart);
+router.get("/:index/index-days", authenticate, requireMarketData, c.indexDays);
 router.get("/:index/daily", authenticate, requireMarketData, c.indexDaily);
 
 export default router;

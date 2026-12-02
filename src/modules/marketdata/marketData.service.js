@@ -361,7 +361,7 @@ export async function indexDaily(key, { from, to }) {
   let fromD = from && /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : null;
   let dates = m.trading.filter((d) => d <= toD && (!fromD || d >= fromD));
   if (!fromD) dates = dates.slice(-120);
-  if (dates.length > 400) throw bad("Pick a range of at most 400 trading days");
+  if (dates.length > 500) throw bad("Pick a range of at most 500 trading days");
   const prefix = indexCfg(key).prefix;
   let i = 0;
   const worker = async () => {
@@ -386,4 +386,23 @@ export async function indexDaily(key, { from, to }) {
   await Promise.all(Array.from({ length: 8 }, worker));
   const candles = dates.map((d) => dailyCache.get(`${key}|${d}`)).filter(Boolean);
   return { index: key, label: INDICES[key].label, candles };
+}
+
+/** 1-minute index bars of the `count` trading days that end on `to` (oldest first): the chart loads history in blocks while scrolling back */
+export async function indexChartDays(key, { to, count }) {
+  const m = await needManifest(key);
+  const n = Math.max(1, Math.min(10, Number(count) || 5));
+  const end = to && /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : m.trading.at(-1);
+  const dates = m.trading.filter((d) => d <= end).slice(-n);
+  if (!dates.length) throw bad("No index data before this date", 404);
+  const prefix = indexCfg(key).prefix;
+  const days = await Promise.all(
+    dates.map(async (date) => {
+      const buf = await getObject(`${prefix}idx_${date}.json.gz`);
+      if (!buf) return null;
+      const raw = await parseGz(buf);
+      return { date, bars: Object.keys(raw).sort().map((t) => [t, ...raw[t]]) };
+    })
+  );
+  return { index: key, label: INDICES[key].label, first: m.trading[0], days: days.filter(Boolean) };
 }
