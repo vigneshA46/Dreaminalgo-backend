@@ -5,6 +5,7 @@
  */
 
 import { runPivotOptionBuyingCumRangeBacktest } from "./pivotCumulative.service.js";
+import { runRangeTracingBacktest } from "./rangeTracing.service.js";
 import { runNiftyOptionPivotBufferBacktest } from "./pivotBuffer.service.js";
 import { runNiftyOptionPivotFixedTargetBacktest } from "./pivotFixedTarget.service.js";
 import { runNiftyOptionLevelBreakoutBacktest } from "./levelBreakout.service.js";
@@ -27,6 +28,16 @@ import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
+  range_tracing_strategy: {
+    title: "Range_tracing_strategy",
+    description:
+      "NIFTY CE + PE range breakout. The range is drawn once a day from a tracked candle or a time window (high / low, open / close, or one line: close / open / high / low); " +
+      "nothing trades before it is complete. Option mode: each option on its own chart, buying a break above its range (the lower line or the broken line is the stop). " +
+      "Index mode: a break above the NIFTY range buys a CE, below buys a PE (strike chosen at entry). Candle-close and / or tick-with-buffer entry, close / tick SL, " +
+      "re-arm, lots with +N after M stops (or targets), per-trade SL and target (fixed or recover loss), trailing (points / money / Heikin Ashi), EMA / VWAP confirmation, " +
+      "no-entry time ranges, no-trade weekdays, day MTM target / SL.",
+    run: runRangeTracingBacktest,
+  },
   pivot_option_buying_cum: {
     title: "Pivot_based_buying_strategy",
     description:

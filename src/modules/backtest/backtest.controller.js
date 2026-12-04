@@ -10,6 +10,7 @@ import * as emaSupertrendService from "./emaSupertrend.service.js";
 import * as emaRejectionService from "./emaSupertrendRejection.service.js";
 import * as supertrendEma1minService from "./supertrendEma1min.service.js";
 import * as pivotCumService from "./pivotCumulative.service.js";
+import * as rangeTracingService from "./rangeTracing.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
 import * as futuresPvService from "./futuresPivotVwap.service.js";
 import * as firstLineService from "./firstCandleLine.service.js";
@@ -136,6 +137,7 @@ const RANGE_JOBS = {
   nifty_rsi_ema_crossover_option_buying: { run: rsiEmaService.runNiftyRsiEmaCrossoverBacktest, validate: rsiEmaService.validateRsiEmaOptions },
   nifty_first_candle_line_option_buying: { run: firstLineService.runNiftyFirstCandleLineBacktest, validate: firstLineService.validateFirstCandleLineOptions },
   nifty_futures_pivot_vwap_option_buying: { run: futuresPvService.runNiftyFuturesPivotVwapBacktest, validate: futuresPvService.validateFuturesPivotVwapOptions },
+  range_tracing_strategy: { run: rangeTracingService.runRangeTracingBacktest, validate: rangeTracingService.validateRangeTracingOptions },
   pivot_option_buying_cum: { run: pivotCumService.runPivotOptionBuyingCumRangeBacktest, validate: pivotCumService.validateCumOptions },
   nifty_hourly_range_touch_custom: { run: hourlyRangeService.runNiftyHourlyRangeTouchCustomBacktest, validate: hourlyRangeService.validateCustomOptions },
   nifty_hourly_open_close_touch: { run: hourlyRangeService.runNiftyHourlyOpenCloseTouchBacktest, validate: hourlyRangeService.validateCustomOptions },
@@ -195,6 +197,10 @@ export const startSupertrendEma1minJob = startRangeJob("nifty_supertrend_ema_buy
 
 // POST /api/backtest/pivot_option_buying_cum/start
 export const startPivotCumJob = startRangeJob("pivot_option_buying_cum");
+
+// POST /api/backtest/range_tracing_strategy and /start
+export const rangeTracingStrategy = runBacktest(rangeTracingService.runRangeTracingBacktest);
+export const startRangeTracingJob = startRangeJob("range_tracing_strategy");
 
 // POST /api/backtest/nifty_futures_pivot_vwap_option_buying/start
 export const startFuturesPivotVwapJob = startRangeJob("nifty_futures_pivot_vwap_option_buying");

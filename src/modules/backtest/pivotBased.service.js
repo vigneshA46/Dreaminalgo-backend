@@ -289,9 +289,13 @@ function indexOhlc(bars) {
 // ONE DAY SIMULATION
 // =========================
 
-class PivotBasedDaySim {
+export class PivotBasedDaySim {
   static needsIndex = true;
   static indexHistoryDays = 4;
+  /** options -> rules (the range strategy swaps in its own) */
+  static rulesFrom(options) {
+    return pivotRules(options);
+  }
   static wantsPrev(options) {
     try {
       return pivotRules(options).mode === "option";
@@ -315,7 +319,7 @@ class PivotBasedDaySim {
     this.prev2 = ctx.prev2 || null;
     this.index = index || {};
     this.history = ctx.history || [];
-    this.rules = pivotRules(ctx.options);
+    this.rules = this.constructor.rulesFrom(ctx.options);
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
     this.dayClosed = false;
     this.closeReason = null;
@@ -616,6 +620,7 @@ class PivotBasedDaySim {
       exitType: kind,
       pnl: round(tradePnl),
       sidePnlAfter: round(leg.pnl),
+      ...this.tradeExtras(leg),
     });
     this.log("EXIT", `EXIT ${leg.name} ${leg.strike} @ ${price.toFixed(2)} | ${reason} | ${tradePnl.toFixed(0)}`, {
       side: leg.name, strike: leg.strike, price: round(price), pnl: round(tradePnl), exitType: kind,
@@ -635,7 +640,12 @@ class PivotBasedDaySim {
     const stopKind = kind === "SL" || kind === "TRADE_SL" || kind === "TRAIL";
     if (stopKind || (kind === "TARGET" && r.rearm)) leg.armedPivot = null;
 
-    // lot progression: a target (or a trail that closes in profit) back to the start lot; a stop counts towards the increase
+    this.updateLots(leg, kind, tradePnl, stopKind);
+  }
+
+  /** lot progression: a target (or a trail that closes in profit) back to the start lot; a stop counts towards the increase */
+  updateLots(leg, kind, tradePnl, stopKind) {
+    const r = this.rules;
     const win = kind === "TARGET" || (kind === "TRAIL" && tradePnl >= 0);
     if (win) {
       leg.lot = r.startLot;
@@ -663,12 +673,22 @@ class PivotBasedDaySim {
   // ---------- strategy ----------
 
   /** a new entry is allowed: inside the trade window and outside every no-entry range */
-  canEnter() {
+  canEnter(leg) { // eslint-disable-line no-unused-vars
     return this.inTradeWindow() && !this.rules.noEntry.some((r) => r.from <= this.now && this.now < r.to);
   }
 
   inTradeWindow() {
     return TRADE_START <= this.now && this.now < TRADE_END;
+  }
+
+  /** the level the stop loss sits on: the pivot of the entry (the range strategy can use another line) */
+  slRef(leg) {
+    return leg.entryPivot;
+  }
+
+  /** extra fields of a finished trade (the range strategy adds its lines) */
+  tradeExtras() {
+    return {};
   }
 
   onCandleClose(leg, candle, sig, opt) {
@@ -678,7 +698,7 @@ class PivotBasedDaySim {
     // ---- candle close stop loss (index chart in index mode) ----
     if (leg.position) {
       if (this.rules.slType !== "tick" && !leg.trailOn) {
-        const pv = leg.entryPivot;
+        const pv = this.slRef(leg);
         if (d > 0 ? c < pv[1] : c > pv[1]) {
           this.exitPosition(leg, opt, `Candle close ${c} ${d > 0 ? "<" : ">"} ${pv[0]} ${pv[1]}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
           return true;
@@ -692,8 +712,9 @@ class PivotBasedDaySim {
       leg.skipFirstCandle = false;
       return false;
     }
+    if (this.rules.candleEntry === false) return false;
     const pivot = leg.armedPivot;
-    if (!pivot || !this.canEnter()) return false;
+    if (!pivot || !this.canEnter(leg)) return false;
     const avg = (o + h + l + c) / 4;
     const level = pivot[1];
     const ok = d > 0 ? c > level && avg > level && avg < c : c < level && avg < level && avg > c;
@@ -759,7 +780,7 @@ class PivotBasedDaySim {
 
     // ---- pivot stop (tick), until a trail has started ----
     if (r.slType !== "close" && !leg.trailOn) {
-      const pv = leg.entryPivot;
+      const pv = this.slRef(leg);
       if (d > 0 ? sig <= pv[1] - r.slBuffer + 1e-9 : sig >= pv[1] + r.slBuffer - 1e-9) {
         this.exitPosition(leg, opt, `Tick ${sig.toFixed(2)} ${d > 0 ? "<=" : ">="} ${pv[0]} ${pv[1]} ${d > 0 ? "-" : "+"} ${r.slBuffer}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
         return true;
@@ -771,7 +792,7 @@ class PivotBasedDaySim {
   checkTickEntry(leg, sig, opt) {
     const pivot = leg.armedPivot;
     const buf = this.rules.buffer;
-    if (!pivot || buf === null || !this.canEnter()) return false;
+    if (!pivot || buf === null || !this.canEnter(leg)) return false;
     const d = leg.dir;
     const trig = d > 0 ? pivot[1] + buf : pivot[1] - buf;
     if (d > 0 ? sig >= trig - 1e-9 : sig <= trig + 1e-9) {
@@ -882,7 +903,10 @@ class PivotBasedDaySim {
     const d = leg.dir;
     const lv = leg.levels.map((x) => x[1]);
     if (leg.position) {
-      if (r.slType !== "close" && !leg.trailOn) lv.push(d > 0 ? leg.entryPivot[1] - r.slBuffer : leg.entryPivot[1] + r.slBuffer);
+      if (r.slType !== "close" && !leg.trailOn) {
+        const pv = this.slRef(leg);
+        lv.push(d > 0 ? pv[1] - r.slBuffer : pv[1] + r.slBuffer);
+      }
       if (r.trail.mode === "heikin" && leg.trailOn && leg.trailStop !== null) lv.push(leg.trailStop);
     } else {
       if (leg.armedPivot && r.buffer !== null) lv.push(d > 0 ? leg.armedPivot[1] + r.buffer : leg.armedPivot[1] - r.buffer);
@@ -1028,16 +1052,17 @@ class PivotBasedDaySim {
 
   // ---------- day ----------
 
-  run() {
+  /** prepares the lines / strikes of the day; returns { start } or { error } */
+  setup() {
     const r = this.rules;
     let start = TRADE_START;
     if (this.isIndex) {
-      if (!Object.keys(this.index).length) return "no NIFTY index data for this day";
+      if (!Object.keys(this.index).length) return { error: "no NIFTY index data for this day" };
       const need = r.pivotDay === "previous" ? 2 : 1;
-      if (this.history.length < need) return `no NIFTY data for the ${need === 2 ? "day before the previous trading day" : "previous trading day"}`;
+      if (this.history.length < need) return { error: `no NIFTY data for the ${need === 2 ? "day before the previous trading day" : "previous trading day"}` };
       const src = this.history[this.history.length - need];
       const ohlc = indexOhlc(src.bars);
-      if (!ohlc) return `no NIFTY bars on ${src.date} for the pivots`;
+      if (!ohlc) return { error: `no NIFTY bars on ${src.date} for the pivots` };
       const { levels } = calculatePivots(ohlc);
       this.indexPivot = { date: src.date, ohlc, levels };
       for (const leg of Object.values(this.legs)) {
@@ -1048,14 +1073,21 @@ class PivotBasedDaySim {
       }
       start = "09:15";
     } else {
-      if (r.pivotDay === "previous" && !this.prev2) return "no option data for the day before the previous trading day (needed for the previous-day pivots)";
+      if (r.pivotDay === "previous" && !this.prev2) return { error: "no option data for the day before the previous trading day (needed for the previous-day pivots)" };
       this.now = TRADE_START;
       for (const side of ["CE", "PE"]) {
         const sel = this.selectInitialStrike(side);
-        if (!sel) return `no ${side} strike for the ${r.strikeMode === "offset" ? "chosen strike" : `LTP rule near ${r.ltpValue}`} with ${r.pivotDay === "previous" ? "day-before-previous" : "previous-day"} data`;
+        if (!sel) return { error: `no ${side} strike for the ${r.strikeMode === "offset" ? "chosen strike" : `LTP rule near ${r.ltpValue}`} with ${r.pivotDay === "previous" ? "day-before-previous" : "previous-day"} data` };
         this.applyContract(this.legs[side], sel);
       }
     }
+    return { start };
+  }
+
+  run() {
+    const prep = this.setup();
+    if (prep.error) return prep.error;
+    const { start } = prep;
 
     for (const hhmm of minutesBetween(start, "15:29")) {
       this.now = hhmm;
