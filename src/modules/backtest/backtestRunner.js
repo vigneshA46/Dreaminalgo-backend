@@ -35,6 +35,29 @@ function legReport(leg) {
   };
 }
 
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** options.skipWeekdays: weekdays with no trading at all, e.g. ["Tue"] (Mon..Fri or Mon=1..Fri=5). Returns { set, errors } */
+export function parseSkipWeekdays(options) {
+  const raw = options?.skipWeekdays;
+  const errors = [];
+  const set = new Set();
+  if (raw === undefined || raw === null) return { set, errors };
+  if (!Array.isArray(raw)) return { set, errors: ["skipWeekdays must be a list of weekdays, e.g. [\"Tue\"]"] };
+  for (const w of raw) {
+    const i = typeof w === "number" ? w : WEEKDAY_NAMES.findIndex((n) => n.toLowerCase() === String(w).slice(0, 3).toLowerCase());
+    if (!Number.isInteger(i) || i < 1 || i > 5) errors.push(`skipWeekdays: "${w}" is not a weekday (use Mon, Tue, Wed, Thu, Fri)`);
+    else set.add(i);
+  }
+  if (set.size >= 5) errors.push("skipWeekdays: all five weekdays are skipped, nothing would trade");
+  return { set, errors };
+}
+
+export function validateSkipWeekdays(options) {
+  const { errors } = parseSkipWeekdays(options);
+  if (errors.length) throw new BacktestError("Invalid options", 400, errors);
+}
+
 export async function runDays(input, SimClass, label, hooks = {}) {
   const started = Date.now();
   const log = new RunLog();
@@ -67,6 +90,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
   let doneDays = 0;
   let cancelled = false;
   let dailyAll = null;
+  const skipDow = parseSkipWeekdays(input.options).set;
 
   for (let day = input.fromDate; day <= input.toDate; day = addDays(day, 1)) {
     if (isWeekend(day)) continue;
@@ -78,6 +102,11 @@ export async function runDays(input, SimClass, label, hooks = {}) {
     }
     doneDays += 1;
     const rec = { date: day, day: dowName(day) };
+    if (skipDow.size && skipDow.has(new Date(`${day}T00:00:00Z`).getUTCDay())) {
+      days.push({ ...rec, status: "holiday", message: `no trading on ${rec.day} (weekday filter)` });
+      log.info(`no trading on ${rec.day} (weekday filter)`, day);
+      continue;
+    }
 
     let today;
     let prev;

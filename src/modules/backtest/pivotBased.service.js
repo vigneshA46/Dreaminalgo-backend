@@ -43,7 +43,7 @@ import {
   TRADE_END,
   TICK_EPS,
 } from "./backtest.service.js";
-import { runDays, inr } from "./backtestRunner.js";
+import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { parseStrike, strikeLabel } from "./firstCandleLine.service.js";
 
@@ -246,6 +246,7 @@ export function pivotRules(raw = {}) {
 }
 
 export const validatePivotBasedOptions = (options) => {
+  validateSkipWeekdays(options);
   pivotRules(options);
 };
 

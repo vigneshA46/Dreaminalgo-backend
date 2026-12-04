@@ -129,7 +129,7 @@ const RANGE_JOBS = {
   nifty_option_pivot_fixed_target: { run: pivotFixedTargetService.runNiftyOptionPivotFixedTargetBacktest, validate: noOptions },
   nifty_hourly_range_touch: { run: hourlyRangeService.runNiftyHourlyRangeTouchBacktest, validate: noOptions },
   nifty_hourly_range_touch_1m: { run: hourlyRangeService.runNiftyHourlyRangeTouch1mBacktest, validate: noOptions },
-  nifty_bearish_breakout_option_buying: { run: bearishBreakoutService.runNiftyBearishBreakoutOptionBuyingBacktest, validate: noOptions },
+  nifty_bearish_breakout_option_buying: { run: bearishBreakoutService.runNiftyBearishBreakoutOptionBuyingBacktest, validate: bearishBreakoutService.validateBearishBreakoutOptions },
   nifty_option_level_breakout: { run: levelBreakoutService.runNiftyOptionLevelBreakoutBacktest, validate: levelBreakoutService.validateLevelBreakoutOptions },
   nifty_sd_fib_buy_above_st: { run: sdFibService.runNiftySdFibBuyAboveStBacktest, validate: sdFibService.validateSdFibOptions },
   nifty_range_lines_option_selling: { run: rangeLinesService.runNiftyRangeLinesSellingBacktest, validate: rangeLinesService.validateRangeLinesOptions },

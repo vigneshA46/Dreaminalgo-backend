@@ -24,7 +24,7 @@
  */
 
 import { round, minutesBetween, LOTSIZE, TRADE_END } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { runDays, summarize, inr, validateSkipWeekdays } from "./backtestRunner.js";
 import { cleanCandles, optionMarkers } from "./charts.js";
 
 // =========================
@@ -446,7 +446,7 @@ class BearishBreakoutDaySim {
 // =========================
 
 /** these strategies have no settings: the check only exists so the job / access routes can treat them like the others */
-export const validateBearishBreakoutOptions = () => {};
+export const validateBearishBreakoutOptions = (options) => validateSkipWeekdays(options);
 
 export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
   const assemble = (run) => {
