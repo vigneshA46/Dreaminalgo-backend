@@ -28,10 +28,13 @@ import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.j
 
 export const BACKTEST_STRATEGIES = {
   pivot_option_buying_cum: {
-    title: "pivot_cumulative_option_buying",
+    title: "Pivot_based_buying_strategy",
     description:
-      "NIFTY CE + PE option buying on previous-day pivot levels (P, R1–R3, S1–S3). Cumulative ₹3,250 side target, " +
-      "lots 2 → 15 (+1 lot on every 2nd SL in a row), strike change outside 170–280. Inputs: date range, candle timeframe (1 / 3 / 5 / 15 min) and day MTM target / SL, each on or off (default SL −₹13,000).",
+      "NIFTY CE + PE option buying on pivot levels (P, R1–R3, S1–S3) of the previous day or the day before. Option mode: each option on its own chart " +
+      "(strike by ATM / ITM / LTP, strike change, buffer entry, candle-close entry with the average-price rule); index mode: the NIFTY chart gives the signals " +
+      "(close above a pivot buys a CE, close below buys a PE, strike chosen at entry). Lots start / max with +N after every M stops, per-trade SL and target " +
+      "(fixed or recover loss), cumulative side target, trailing (points / money / Heikin Ashi), EMA / VWAP confirmation, re-arm, close or tick based SL, " +
+      "day MTM target / SL. Defaults reproduce the old cumulative strategy.",
     run: runPivotOptionBuyingCumRangeBacktest,
   },
   nifty_option_pivot_buffer: {

@@ -81,6 +81,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
 
     let today;
     let prev;
+    let prev2 = null;
     let index = null;
     let history = null;
     let daily = null;
@@ -95,7 +96,9 @@ export async function runDays(input, SimClass, label, hooks = {}) {
         continue;
       }
       // strategies that only use today's bars (needsPrev = false) skip the previous day's download
-      if (SimClass.needsPrev !== false) {
+      // (a strategy can decide from its options: SimClass.wantsPrev(options) / wantsPrev2(options))
+      const wantsPrev = typeof SimClass.wantsPrev === "function" ? SimClass.wantsPrev(input.options) : SimClass.needsPrev !== false;
+      if (wantsPrev) {
         const pday = await prevTradingDay(dh, day);
         if (!pday) {
           days.push({ ...rec, status: "skipped", message: "no previous trading day found" });
@@ -103,8 +106,23 @@ export async function runDays(input, SimClass, label, hooks = {}) {
           continue;
         }
         // today's nearest contract on the previous day: code 1, or code 2 if that day was an expiry
-        const prevCode = isExpiryDay(await dh.day(pday, 1)) ? 2 : 1;
-        prev = await dh.day(pday, prevCode);
+        const prevExpiry = isExpiryDay(await dh.day(pday, 1));
+        prev = await dh.day(pday, prevExpiry ? 2 : 1);
+        // the day before the previous one (same contracts): one expiry further for every expiry day in between. The
+        // stored data has the next contract only on expiry days, so a missing file leaves prev2 null and the strategy skips the day
+        if (typeof SimClass.wantsPrev2 === "function" && SimClass.wantsPrev2(input.options)) {
+          prev2 = null;
+          try {
+            const pday2 = await prevTradingDay(dh, pday);
+            if (pday2) {
+              const code2 = 1 + (prevExpiry ? 1 : 0) + (isExpiryDay(await dh.day(pday2, 1)) ? 1 : 0);
+              const d2 = await dh.day(pday2, code2);
+              if (d2 && !d2.holiday) prev2 = d2;
+            }
+          } catch (e) {
+            log.warn(`no data for the day before the previous trading day: ${e.message}`, day);
+          }
+        }
       }
       if (SimClass.needsIndex) index = await dh.indexDay(day);
       // indicator strategies: the NIFTY 1-min bars of the last N trading days before this one (oldest first),
@@ -145,7 +163,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
 
     let sim;
     try {
-      sim = new SimClass(day, today, prev, index, { history, daily, futures, options: input.options });
+      sim = new SimClass(day, today, prev, index, { history, daily, futures, prev2, options: input.options });
       const err = sim.run();
       if (err) {
         days.push({ ...rec, status: "skipped", message: err });
