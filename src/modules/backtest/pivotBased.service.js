@@ -330,6 +330,7 @@ export class PivotBasedDaySim {
     this.seq = 0; // tick counter
     this.confCache = new Map();
     this.indexPivot = null;
+    this.contractLevels = new Map(); // `${side}-${strike}` -> pivot lines of every contract that was watched / traded
   }
 
   get isIndex() {
@@ -461,6 +462,7 @@ export class PivotBasedDaySim {
     leg.bucket = null; // candle being built for the new contract
     this.seedHa(leg);
     leg.strikesUsed.push(sel.strike);
+    this.contractLevels.set(`${leg.name}-${sel.strike}`, { levels: sel.levels, ohlc: sel.ohlc });
     if (!leg.firstLevels) leg.firstLevels = sel.levels;
     this.log("SELECT", `${leg.name} ${sel.strike} LTP ${sel.ltp}`, {
       side: leg.name, strike: sel.strike, ltp: sel.ltp, prevDay: sel.ohlc, pivots: Object.fromEntries(sel.levels),
@@ -1109,7 +1111,19 @@ export class PivotBasedDaySim {
 
   dayExtras() {
     const tf = this.rules.timeframe;
-    if (!this.isIndex) return { charts: optionTradeCharts(this.data, this.trades, tf) };
+    const pivotColor = (name) => (name === "P" ? "#1c7ed6" : name.startsWith("R") ? "#2f9e44" : "#e03131");
+    if (!this.isIndex) {
+      // each traded option's chart carries that option's own pivot lines (of the previous day or the day before)
+      const charts = optionTradeCharts(this.data, this.trades, tf);
+      const day = this.rules.pivotDay === "previous" ? "day before the previous day" : "previous day";
+      for (const c of charts) {
+        const cl = this.contractLevels.get(c.id.replace(/^opt-/, ""));
+        if (!cl) continue;
+        c.subtitle = `traded option · pivots of its ${day} (H ${cl.ohlc.high} L ${cl.ohlc.low} C ${cl.ohlc.close})`;
+        c.levels = cl.levels.map(([name, value]) => ({ name: `${name} ${value}`, value, color: pivotColor(name), dash: "4 4" }));
+      }
+      return { charts };
+    }
     const rows = aggregateBars(this.index, tf);
     const p = this.indexPivot;
     return {
