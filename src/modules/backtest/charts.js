@@ -48,8 +48,8 @@ export const cleanCandles = (rows) =>
 export function indexMarkers(trades) {
   const out = [];
   for (const t of trades) {
-    const ce = t.side === "CE";
-    out.push({ time: t.entryTime, kind: ce ? "buy" : "sell", at: ce ? "low" : "high", text: `${ce ? "BUY" : "SELL"} ${t.side} ${t.strike} @ ${t.entryPrice}` });
+    const ce = t.action ? t.direction === "UP" : t.side === "CE"; // the index broke up: marker under the candle
+    out.push({ time: t.entryTime, kind: ce ? "buy" : "sell", at: ce ? "low" : "high", text: `${t.action || "BUY"} ${t.side} ${t.strike} @ ${t.entryPrice}` });
     out.push({ time: t.exitTime, kind: "exit", at: ce ? "high" : "low", text: `EXIT ${t.side} ${t.exitPrice} (${t.pnl >= 0 ? "+" : ""}${Math.round(t.pnl)})` });
   }
   return out;
@@ -59,7 +59,7 @@ export function indexMarkers(trades) {
 export function optionMarkers(trades) {
   const out = [];
   for (const t of trades) {
-    out.push({ time: t.entryTime, kind: "buy", price: t.entryPrice, text: `BUY @ ${t.entryPrice}` });
+    out.push({ time: t.entryTime, kind: t.action === "SELL" ? "sell" : "buy", price: t.entryPrice, text: `${t.action || "BUY"} @ ${t.entryPrice}` });
     out.push({ time: t.exitTime, kind: "exit", price: t.exitPrice, text: `EXIT @ ${t.exitPrice} (${t.pnl >= 0 ? "+" : ""}${Math.round(t.pnl)})` });
   }
   return out;

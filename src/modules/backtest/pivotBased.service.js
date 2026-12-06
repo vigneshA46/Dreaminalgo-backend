@@ -339,7 +339,8 @@ export class PivotBasedDaySim {
 
   initLeg(name) {
     return {
-      name, dir: this.rules.mode === "index" && name === "PE" ? -1 : 1,
+      name, sgn: this.rules.sell ? -1 : 1, // sgn: +1 the option is bought, -1 it is sold (short); dir: the way the signal chart must break
+      dir: (this.rules.mode === "index" && name === "PE" ? -1 : 1) * (this.rules.sell ? -1 : 1),
       strike: null, levels: [], ohlc: null, firstLevels: null,
       armedPivot: null, prevSig: null, skipFirstCandle: true, sigLtp: null,
       position: false, entryPrice: null, entryTime: null, entryPivot: null, entryReason: null, entryType: null, entrySig: null, enteredSeq: -1,
@@ -545,7 +546,7 @@ export class PivotBasedDaySim {
 
   static runningPnl(leg) {
     if (!leg.position) return 0;
-    return (leg.ltp - leg.entryPrice) * LOTSIZE * leg.lot;
+    return (leg.ltp - leg.entryPrice) * leg.sgn * LOTSIZE * leg.lot;
   }
 
   realizedTotal() {
@@ -592,16 +593,16 @@ export class PivotBasedDaySim {
       const t = r.tradeTarget;
       const qty = LOTSIZE * leg.lot;
       const base = t.unit === "points" ? t.value : t.value / qty;
-      leg.targetPrice = price + base + (t.kind === "recover" ? leg.carried / qty : 0);
+      leg.targetPrice = price + leg.sgn * (base + (t.kind === "recover" ? leg.carried / qty : 0));
     }
-    this.log("ENTRY", `BUY ${leg.name} ${leg.strike} @ ${price.toFixed(2)} lot ${leg.lot} | ${reason}`, {
+    this.log("ENTRY", `${leg.sgn > 0 ? "BUY" : "SELL"} ${leg.name} ${leg.strike} @ ${price.toFixed(2)} lot ${leg.lot} | ${reason}`, {
       side: leg.name, strike: leg.strike, price: round(price), lot: leg.lot,
     });
   }
 
   exitPosition(leg, price, reason, kind) {
     const r = this.rules;
-    const tradePnl = (price - leg.entryPrice) * LOTSIZE * leg.lot;
+    const tradePnl = (price - leg.entryPrice) * leg.sgn * LOTSIZE * leg.lot;
     leg.pnl += tradePnl;
     this.trades.push({
       side: leg.name,
@@ -615,7 +616,7 @@ export class PivotBasedDaySim {
       pivot: `${leg.entryPivot[0]} ${leg.entryPivot[1]}`,
       entryType: leg.entryType,
       direction: leg.dir > 0 ? "UP" : "DOWN",
-      points: round(price - leg.entryPrice),
+      points: round((price - leg.entryPrice) * leg.sgn),
       ...(this.isIndex ? { signalEntry: round(leg.entrySig, 2), signalExit: round(leg.sigLtp, 2) } : {}),
       entryReason: leg.entryReason,
       exitReason: reason,
@@ -734,12 +735,12 @@ export class PivotBasedDaySim {
     const t = this.rules.trail;
     const start = this.perUnit(leg, t.mode === "mtm" ? "mtm" : "points", t.start);
     const step = this.perUnit(leg, t.mode === "mtm" ? "mtm" : "points", t.step);
-    const profit = opt - leg.entryPrice;
+    const profit = (opt - leg.entryPrice) * leg.sgn;
     if (profit < start - EPS_PT) return;
     leg.trailOn = true;
     const steps = Math.floor((profit - start + EPS_PT) / step);
-    const stop = leg.entryPrice + steps * step;
-    if (leg.trailStop === null || stop > leg.trailStop) leg.trailStop = stop;
+    const stop = leg.entryPrice + leg.sgn * steps * step;
+    if (leg.trailStop === null || (leg.sgn > 0 ? stop > leg.trailStop : stop < leg.trailStop)) leg.trailStop = stop;
   }
 
   checkTickExits(leg, sig, opt) {
@@ -753,7 +754,7 @@ export class PivotBasedDaySim {
         this.exitPosition(leg, opt, `Side target ₹${targetRs.toFixed(0)} (side pnl ${sideTotal.toFixed(0)})`, "TARGET");
         return true;
       }
-    } else if (r.sideTarget === "trade" && leg.targetPrice !== null && opt >= leg.targetPrice - EPS_PT) {
+    } else if (r.sideTarget === "trade" && leg.targetPrice !== null && (opt - leg.targetPrice) * leg.sgn >= -EPS_PT) {
       const t = r.tradeTarget;
       this.exitPosition(leg, opt, `Trade target ${leg.targetPrice.toFixed(2)} reached (${t.kind === "recover" ? "recover loss + " : ""}${t.value} ${t.unit === "points" ? "points" : "₹"})`, "TARGET");
       return true;
@@ -763,7 +764,7 @@ export class PivotBasedDaySim {
     if (r.trail.mode === "points" || r.trail.mode === "mtm") this.updateTrail(leg, opt);
     if (leg.trailOn && leg.trailStop !== null) {
       const heikin = r.trail.mode === "heikin";
-      const hit = heikin ? (d > 0 ? sig <= leg.trailStop + EPS_PT : sig >= leg.trailStop - EPS_PT) : opt <= leg.trailStop + EPS_PT;
+      const hit = heikin ? (d > 0 ? sig <= leg.trailStop + EPS_PT : sig >= leg.trailStop - EPS_PT) : (opt - leg.trailStop) * leg.sgn <= EPS_PT;
       if (hit) {
         const what = heikin ? `Heikin Ashi trail ${round(leg.trailStop, 2)} (${r.trail.haTf}-min)` : `Trail ${round(leg.trailStop, 2)}`;
         this.exitPosition(leg, opt, `${what} touched at ${heikin ? `${round(sig, 2)}` : opt.toFixed(2)}`, "TRAIL");
@@ -773,8 +774,8 @@ export class PivotBasedDaySim {
 
     // ---- per-trade stop from the entry price ----
     if (r.tradeSl) {
-      const lvl = leg.entryPrice - this.perUnit(leg, r.tradeSl.unit, r.tradeSl.value);
-      if (opt <= lvl + EPS_PT) {
+      const lvl = leg.entryPrice - leg.sgn * this.perUnit(leg, r.tradeSl.unit, r.tradeSl.value);
+      if ((opt - lvl) * leg.sgn <= EPS_PT) {
         this.exitPosition(leg, opt, `Trade SL ${r.tradeSl.value} ${r.tradeSl.unit === "points" ? "points" : "₹"} from entry ${round(leg.entryPrice, 2)}`, "TRADE_SL");
         return true;
       }
@@ -926,23 +927,23 @@ export class PivotBasedDaySim {
     const r = this.rules;
     const qty = LOTSIZE * leg.lot;
     const lv = [];
-    if (r.sideTarget === "cumulative") lv.push(leg.entryPrice + (leg.targetPoints * LOTSIZE - leg.pnl) / qty);
+    if (r.sideTarget === "cumulative") lv.push(leg.entryPrice + leg.sgn * (leg.targetPoints * LOTSIZE - leg.pnl) / qty);
     else if (r.sideTarget === "trade" && leg.targetPrice !== null) lv.push(leg.targetPrice);
-    if (r.tradeSl) lv.push(leg.entryPrice - this.perUnit(leg, r.tradeSl.unit, r.tradeSl.value));
+    if (r.tradeSl) lv.push(leg.entryPrice - leg.sgn * this.perUnit(leg, r.tradeSl.unit, r.tradeSl.value));
     if (r.trail.mode === "points" || r.trail.mode === "mtm") {
       const unit = r.trail.mode === "mtm" ? "mtm" : "points";
       const start = this.perUnit(leg, unit, r.trail.start);
       const step = this.perUnit(leg, unit, r.trail.step);
-      if (!leg.trailOn) lv.push(leg.entryPrice + start);
+      if (!leg.trailOn) lv.push(leg.entryPrice + leg.sgn * start);
       else {
         lv.push(leg.trailStop);
-        lv.push(leg.trailStop + start + step);
+        lv.push(leg.trailStop + leg.sgn * (start + step));
       }
     }
     const other = this.legs[leg.name === "CE" ? "PE" : "CE"];
     const rest = this.realizedTotal() + PivotBasedDaySim.runningPnl(other);
-    if (r.dayMaxLoss !== null) lv.push(leg.entryPrice + (r.dayMaxLoss - rest) / qty);
-    if (r.dayTarget !== null) lv.push(leg.entryPrice + (r.dayTarget - rest) / qty);
+    if (r.dayMaxLoss !== null) lv.push(leg.entryPrice + leg.sgn * (r.dayMaxLoss - rest) / qty);
+    if (r.dayTarget !== null) lv.push(leg.entryPrice + leg.sgn * (r.dayTarget - rest) / qty);
     return lv;
   }
 

@@ -23,6 +23,10 @@
  *            a target only with re-arm on
  * EXIT       stop loss on the chosen line (candle close and / or tick), per-trade stop (points / money), trade target
  *            (fixed / recover loss + target, points or money), trailing (points / money / Heikin Ashi), day limits, 15:14
+ * SELLING    tradeType "sell" is the mirror image: option mode sells an option that breaks BELOW its lower line (stop above the
+ *            upper line / the broken line); index mode sells a PE on a break above and a CE on a break below. Profit is
+ *            entry - exit, so a target is below the entry and a stop above it; trailing, per-trade stop, day limits and
+ *            the EMA / VWAP side (sell below it) are mirrored the same way.
  * LOTS       start lot, +N lots after every M-th stop in a row (or after every M-th target in a row), max lot
  */
 
@@ -44,6 +48,7 @@ const SELECT_BAR = "09:16";
 
 export const RANGE_DEFAULTS = {
   mode: "option", // option | index
+  tradeType: "buy", // buy | sell (selling = the mirror image: the option is sold short)
   timeframe: 1, // candles that decide the close entry / confirmation
   tracking: { kind: "candle", start: "09:15", tf: 15, from: "09:15", to: "09:30" }, // candle: start + tf | time: from - to
   basis: "highlow", // highlow | openclose | close | open | high | low
@@ -151,6 +156,8 @@ export function rangeRules(raw = {}) {
   const lotIncreaseOn = String(merged.lotIncreaseOn).toLowerCase();
   if (!["sl", "target"].includes(lotIncreaseOn)) errors.push("options.lotIncreaseOn must be sl or target");
 
+  const tradeType = String(merged.tradeType).toLowerCase();
+  if (!["buy", "sell"].includes(tradeType)) errors.push("options.tradeType must be buy or sell");
   if (typeof merged.allowReentry !== "boolean") errors.push("options.allowReentry must be true or false");
   const mt = merged.maxTrades && typeof merged.maxTrades === "object" ? merged.maxTrades : {};
   let maxTrades = null;
@@ -168,6 +175,7 @@ export function rangeRules(raw = {}) {
     range: { kind, from, to, basis, single },
     slLine: single ? "entry" : slLine, lotIncreaseOn,
     allowReentry: merged.allowReentry, maxTrades,
+    sell: tradeType === "sell",
   };
 }
 
@@ -296,6 +304,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     const sl = this.slRef(leg);
     const r = leg.range;
     return {
+      action: leg.sgn > 0 ? "BUY" : "SELL",
       rangeHigh: r?.upper?.[1] ?? null,
       rangeLow: r?.single ? null : r?.lower?.[1] ?? null,
       slLine: sl ? `${sl[0]} ${sl[1]}` : null,
@@ -432,9 +441,14 @@ export async function runRangeTracingBacktest(input) {
         toDate: input.toDate,
         lotSize: LOTSIZE,
         mode: rules.mode,
+        tradeType: rules.sell ? "sell" : "buy",
         description: rules.mode === "index"
-          ? "range of the NIFTY index chart: a break above buys a CE, a break below buys a PE (the strike is chosen at the entry)"
-          : "each option on its own chart with its own range, buying only",
+          ? (rules.sell
+            ? "range of the NIFTY index chart: a break above sells a PE, a break below sells a CE (the strike is chosen at the entry)"
+            : "range of the NIFTY index chart: a break above buys a CE, a break below buys a PE (the strike is chosen at the entry)")
+          : (rules.sell
+            ? "each option on its own chart with its own range, selling only: a break below the range sells the option"
+            : "each option on its own chart with its own range, buying only"),
         range: `${rg.kind === "candle" ? `candle ${rg.from} (${toMin(rg.to) - toMin(rg.from)}-min)` : `time ${rg.from} - ${rg.to}`}: ${BASIS_TEXT[rg.basis]}; no entry before ${rg.to}`,
         baseLot: rules.startLot,
         maxLot: rules.maxLot,
