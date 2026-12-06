@@ -19,7 +19,7 @@
  * ENTRY      close : a candle close beyond the line (average price rule as in the pivot strategy) that starts after the
  *                    range is complete, filled at the next tick
  *            point : a tick `buffer` points beyond the line (buffer 0 = the line itself)
- *            whichever comes first; armed by a touch of the line after the range is complete; a stop needs a fresh touch,
+ *            whichever comes first; armed from the moment the range is complete for the day's first entry (no touch needed); after that a stop needs a fresh touch,
  *            a target only with re-arm on
  * EXIT       stop loss on the chosen line (candle close and / or tick), per-trade stop (points / money), trade target
  *            (fixed / recover loss + target, points or money), trailing (points / money / Heikin Ashi), day limits, 15:14
@@ -288,6 +288,11 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     return true;
   }
 
+  enterPosition(leg, ...args) {
+    leg.hadTrade = true; // from now on a stop / target needs a fresh touch (re-arm rules)
+    super.enterPosition(leg, ...args);
+  }
+
   exitPosition(leg, price, reason, kind) {
     super.exitPosition(leg, price, reason, kind);
     if (kind === "TARGET" && !this.rules.allowReentry) leg.tradingDisabled = true; // no trade on this side after its target
@@ -315,9 +320,14 @@ class RangeTracingDaySim extends PivotBasedDaySim {
   /** a touch of the entry line (after the range is complete) arms the entry */
   updateTouch(leg, sig) {
     const prev = leg.prevSig;
-    if (prev === null || !leg.range || this.now < leg.range.readyAt || leg.armedPivot) return;
+    if (!leg.range || this.now < leg.range.readyAt || leg.armedPivot) return;
     const line = this.entryLine(leg);
     if (!line) return;
+    if (!leg.hadTrade) { // the day's first entry needs no touch: the moment the range is complete the line is armed
+      leg.armedPivot = line;
+      return;
+    }
+    if (prev === null) return;
     if (Math.min(prev, sig) <= line[1] && line[1] <= Math.max(prev, sig)) leg.armedPivot = line;
   }
 
