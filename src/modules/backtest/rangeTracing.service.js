@@ -60,7 +60,9 @@ export const RANGE_DEFAULTS = {
   tradeSl: { enabled: false, unit: "points", value: 20 },
   sideTarget: "trade", // trade | none
   tradeTarget: { kind: "fixed", unit: "points", value: 30 },
+  allowReentry: true, // false: after a target that side takes no more trades that day (re-arm then has no meaning)
   rearm: true,
+  maxTrades: { enabled: false, value: 5 }, // trades per day (both sides together)
   startLot: 1,
   maxLot: 10,
   lotIncrease: { enabled: false, value: 1 },
@@ -149,12 +151,23 @@ export function rangeRules(raw = {}) {
   const lotIncreaseOn = String(merged.lotIncreaseOn).toLowerCase();
   if (!["sl", "target"].includes(lotIncreaseOn)) errors.push("options.lotIncreaseOn must be sl or target");
 
+  if (typeof merged.allowReentry !== "boolean") errors.push("options.allowReentry must be true or false");
+  const mt = merged.maxTrades && typeof merged.maxTrades === "object" ? merged.maxTrades : {};
+  let maxTrades = null;
+  if (typeof mt.enabled !== "boolean") errors.push("options.maxTrades.enabled must be true or false");
+  else if (mt.enabled) {
+    const v = Number(mt.value);
+    if (!Number.isInteger(v) || v < 1 || v > 100) errors.push("options.maxTrades.value must be a whole number from 1 to 100");
+    else maxTrades = v;
+  }
+
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
   const single = ["close", "open", "high", "low"].includes(basis);
   return {
     ...pivot, buffer, candleEntry: closeEntry, closeEntry, sideTarget: pivot.sideTarget,
     range: { kind, from, to, basis, single },
     slLine: single ? "entry" : slLine, lotIncreaseOn,
+    allowReentry: merged.allowReentry, maxTrades,
   };
 }
 
@@ -258,7 +271,18 @@ class RangeTracingDaySim extends PivotBasedDaySim {
 
   /** no new entry before the range is complete */
   canEnter(leg) {
-    return super.canEnter(leg) && !!leg.range && this.now >= leg.range.readyAt;
+    if (!super.canEnter(leg) || !leg.range || this.now < leg.range.readyAt) return false;
+    const max = this.rules.maxTrades;
+    if (max !== null) {
+      const open = Object.values(this.legs).filter((l) => l.position).length;
+      if (this.trades.length + open >= max) return false; // the day's trades are used up
+    }
+    return true;
+  }
+
+  exitPosition(leg, price, reason, kind) {
+    super.exitPosition(leg, price, reason, kind);
+    if (kind === "TARGET" && !this.rules.allowReentry) leg.tradingDisabled = true; // no trade on this side after its target
   }
 
   /** the stop loss line: the other line of the range, or the broken line itself */
@@ -422,7 +446,9 @@ export async function runRangeTracingBacktest(input) {
         stopLoss: `${rules.slType === "both" ? "candle close and tick" : rules.slType === "close" ? "candle close" : "tick"} on ${rules.slLine === "opposite" ? "the other line of the range" : "the broken line"} (tick buffer ${rules.slBuffer})`,
         tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : "₹"} from the entry` : false,
         sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "₹"} per trade`,
-        rearm: rules.rearm,
+        allowReentry: rules.allowReentry,
+        rearm: rules.allowReentry ? rules.rearm : "not used (no re-entry after a target)",
+        maxTrades: rules.maxTrades === null ? false : rules.maxTrades,
         trail: rules.trail.mode === "off" ? false : rules.trail.mode === "heikin" ? `Heikin Ashi ${rules.trail.haTf}-min` : `${rules.trail.mode}: start ${rules.trail.start}, step ${rules.trail.step}`,
         confirm: rules.confirm ? (rules.confirm.type === "ema" ? `EMA ${rules.confirm.period}` : "VWAP") : false,
         dayTarget: rules.dayTarget,
