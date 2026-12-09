@@ -6,6 +6,7 @@
 
 import { runPivotOptionBuyingCumRangeBacktest } from "./pivotCumulative.service.js";
 import { runRangeTracingBacktest } from "./rangeTracing.service.js";
+import { runSupertrendStrategyBacktest } from "./supertrendStrategy.service.js";
 import { runNiftyOptionPivotBufferBacktest } from "./pivotBuffer.service.js";
 import { runNiftyOptionPivotFixedTargetBacktest } from "./pivotFixedTarget.service.js";
 import { runNiftyOptionLevelBreakoutBacktest } from "./levelBreakout.service.js";
@@ -28,6 +29,14 @@ import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
+  nifty_supertrend_option_buying: {
+    title: "Supertrend_strategy",
+    description:
+      "NIFTY option buying on the Supertrend (period / factor are inputs) of the NIFTY index (1 / 3 / 5 / 15-min candles): bullish buys a CE, bearish buys a PE, strike chosen at entry (ATM / ITM / OTM / LTP). " +
+      "Candle-close and / or tick-through-the-line entry, optional first-entry rule (close beyond the first candle's close), exit when the Supertrend turns, per-trade SL / target (points or money), " +
+      "trailing (points / money / Heikin Ashi), re-entry switches after a stop / target, max trades per day, lots with +N after M stops (or targets), day MTM target / SL.",
+    run: runSupertrendStrategyBacktest,
+  },
   range_tracing_strategy: {
     title: "Range_tracing_strategy",
     description:

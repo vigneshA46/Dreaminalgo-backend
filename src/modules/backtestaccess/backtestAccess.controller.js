@@ -10,6 +10,7 @@ import { validateLevelBreakoutOptions } from "../backtest/levelBreakout.service.
 import { validateSdFibOptions } from "../backtest/sdFibBuyAbove.service.js";
 import { validateCumOptions } from "../backtest/pivotCumulative.service.js";
 import { validateRangeTracingOptions } from "../backtest/rangeTracing.service.js";
+import { validateSupertrendOptions } from "../backtest/supertrendStrategy.service.js";
 import { validateSt1mOptions } from "../backtest/supertrendEma1min.service.js";
 import { validateFuturesPivotVwapOptions } from "../backtest/futuresPivotVwap.service.js";
 import { validateFirstCandleLineOptions } from "../backtest/firstCandleLine.service.js";
@@ -121,6 +122,7 @@ const RANGE_VALIDATORS = {
   nifty_sd_fib_buy_above_st: validateSdFibOptions,
   pivot_option_buying_cum: validateCumOptions,
   range_tracing_strategy: validateRangeTracingOptions,
+  nifty_supertrend_option_buying: validateSupertrendOptions,
   nifty_hourly_range_touch_custom: validateCustomOptions,
   nifty_hourly_open_close_touch: validateCustomOptions,
   nifty_hull_ma_option_buying: validateHullOptions,
