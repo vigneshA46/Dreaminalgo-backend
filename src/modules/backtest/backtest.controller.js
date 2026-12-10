@@ -12,6 +12,7 @@ import * as supertrendEma1minService from "./supertrendEma1min.service.js";
 import * as pivotCumService from "./pivotCumulative.service.js";
 import * as rangeTracingService from "./rangeTracing.service.js";
 import * as supertrendStrategyService from "./supertrendStrategy.service.js";
+import * as reversalStrategyService from "./reversalStrategy.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
 import * as futuresPvService from "./futuresPivotVwap.service.js";
 import * as firstLineService from "./firstCandleLine.service.js";
@@ -140,6 +141,7 @@ const RANGE_JOBS = {
   nifty_futures_pivot_vwap_option_buying: { run: futuresPvService.runNiftyFuturesPivotVwapBacktest, validate: futuresPvService.validateFuturesPivotVwapOptions },
   range_tracing_strategy: { run: rangeTracingService.runRangeTracingBacktest, validate: rangeTracingService.validateRangeTracingOptions },
   nifty_supertrend_option_buying: { run: supertrendStrategyService.runSupertrendStrategyBacktest, validate: supertrendStrategyService.validateSupertrendOptions },
+  nifty_reversal_levels_option_buying: { run: reversalStrategyService.runReversalLevelsBacktest, validate: reversalStrategyService.validateLevelsOptions },
   pivot_option_buying_cum: { run: pivotCumService.runPivotOptionBuyingCumRangeBacktest, validate: pivotCumService.validateCumOptions },
   nifty_hourly_range_touch_custom: { run: hourlyRangeService.runNiftyHourlyRangeTouchCustomBacktest, validate: hourlyRangeService.validateCustomOptions },
   nifty_hourly_open_close_touch: { run: hourlyRangeService.runNiftyHourlyOpenCloseTouchBacktest, validate: hourlyRangeService.validateCustomOptions },
@@ -207,6 +209,10 @@ export const startRangeTracingJob = startRangeJob("range_tracing_strategy");
 // POST /api/backtest/nifty_supertrend_option_buying and /start
 export const niftySupertrendOptionBuying = runBacktest(supertrendStrategyService.runSupertrendStrategyBacktest);
 export const startSupertrendStrategyJob = startRangeJob("nifty_supertrend_option_buying");
+
+// POST /api/backtest/nifty_reversal_levels_option_buying and /start
+export const niftyReversalLevelsOptionBuying = runBacktest(reversalStrategyService.runReversalLevelsBacktest);
+export const startReversalLevelsJob = startRangeJob("nifty_reversal_levels_option_buying");
 
 // POST /api/backtest/nifty_futures_pivot_vwap_option_buying/start
 export const startFuturesPivotVwapJob = startRangeJob("nifty_futures_pivot_vwap_option_buying");

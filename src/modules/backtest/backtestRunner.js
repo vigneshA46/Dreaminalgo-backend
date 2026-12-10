@@ -91,6 +91,8 @@ export async function runDays(input, SimClass, label, hooks = {}) {
   let cancelled = false;
   let dailyAll = null;
   const skipDow = parseSkipWeekdays(input.options).set;
+  // strategies that need data across the whole run (e.g. levels from months of history) build it once here
+  const shared = typeof SimClass.prepareRun === "function" ? await SimClass.prepareRun(input, dh, log) : null;
 
   for (let day = input.fromDate; day <= input.toDate; day = addDays(day, 1)) {
     if (isWeekend(day)) continue;
@@ -192,7 +194,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
 
     let sim;
     try {
-      sim = new SimClass(day, today, prev, index, { history, daily, futures, prev2, options: input.options });
+      sim = new SimClass(day, today, prev, index, { history, daily, futures, prev2, shared, options: input.options });
       const err = sim.run();
       if (err) {
         days.push({ ...rec, status: "skipped", message: err });

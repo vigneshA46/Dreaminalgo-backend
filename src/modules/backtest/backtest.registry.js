@@ -7,6 +7,7 @@
 import { runPivotOptionBuyingCumRangeBacktest } from "./pivotCumulative.service.js";
 import { runRangeTracingBacktest } from "./rangeTracing.service.js";
 import { runSupertrendStrategyBacktest } from "./supertrendStrategy.service.js";
+import { runReversalLevelsBacktest } from "./reversalStrategy.service.js";
 import { runNiftyOptionPivotBufferBacktest } from "./pivotBuffer.service.js";
 import { runNiftyOptionPivotFixedTargetBacktest } from "./pivotFixedTarget.service.js";
 import { runNiftyOptionLevelBreakoutBacktest } from "./levelBreakout.service.js";
@@ -29,6 +30,14 @@ import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
+  nifty_reversal_levels_option_buying: {
+    title: "Reversal_levels_strategy",
+    description:
+      "NIFTY option buying on support / resistance levels from 4H and 1H swing pivots of the NIFTY index (Dreamin Historical Reversal MTF indicator): pivots of the last 1–6 months, merged and kept within a price range, known only after confirmation. " +
+      "Three modes (any combination): bounce (rejection wick at a level), breakout (candle close or tick through a level) and break and retest. Separate entry and exit timeframes, EMA / Supertrend confirmation, stop beyond the level, " +
+      "target = next level or R multiple, per-trade SL / target, trailing, re-entry switches, max entries per level and per day, lots, strike chosen at entry, day MTM target / SL.",
+    run: runReversalLevelsBacktest,
+  },
   nifty_supertrend_option_buying: {
     title: "Supertrend_strategy",
     description:
