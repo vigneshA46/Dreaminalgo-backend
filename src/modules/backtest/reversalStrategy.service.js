@@ -14,7 +14,7 @@
  *             least `wick` points -> CE; resistance: mirrored -> PE
  *   breakout  a candle closes `break` points beyond a level (the candle before did not) -> CE above / PE below; with the
  *             tick switch a tick through level ± break enters straight away
- *   retest    after such a break, within `wait` candles a candle touches the zone from the broken side and closes on the
+ *   retest    after such a break, within `wait` candles a candle (after the price has first closed beyond the zone) touches the zone from the broken side and closes on the
  *             broken side again -> entry in the direction of the break; a close back through the level cancels it
  * ENTRY       bounce and retest are candle-close entries, a breakout can use the candle close and / or a tick;
  *             filled at the next option tick; optional confirmation on the entry timeframe (EMA or Supertrend);
@@ -283,6 +283,7 @@ class LevelsDaySim extends PivotBasedDaySim {
     this.prevC = null;
     this.candleN = 0;
     this.breaks = []; // breaks waiting for their retest
+    this.lastExit = null;
     this.sig = null; // the entry signal of the last entry candle
     this.sigAt = null;
     this.entryCtx = null;
@@ -394,15 +395,18 @@ class LevelsDaySim extends PivotBasedDaySim {
     if (r.modes.retest) {
       this.breaks = this.breaks.filter((b) => {
         const since = this.candleN - b.n;
+        const wasAway = b.away; // the price must have left the zone before it can come back to it
         if (b.dir > 0) {
           if (c <= b.price) return false; // closed back through the level: the break failed
-          if (l <= b.price + Z) {
+          if (c > b.price + Z) b.away = true;
+          if (wasAway && l <= b.price + Z) {
             add("CE", "RETEST", b.price, b.tfs, `retest of ${b.tfs} ${b.price}: low ${round(l, 2)} reached the zone, closed ${round(c, 2)} above the level`);
             return false;
           }
         } else {
           if (c >= b.price) return false;
-          if (h >= b.price - Z) {
+          if (c < b.price - Z) b.away = true;
+          if (wasAway && h >= b.price - Z) {
             add("PE", "RETEST", b.price, b.tfs, `retest of ${b.tfs} ${b.price}: high ${round(h, 2)} reached the zone, closed ${round(c, 2)} below the level`);
             return false;
           }
@@ -418,10 +422,10 @@ class LevelsDaySim extends PivotBasedDaySim {
       if (r.modes.breakout || r.modes.retest) {
         if (c > L + B && prevC <= L + B) {
           if (r.modes.breakout && r.closeEntry) add("CE", "BREAKOUT", L, tfs, `candle closed ${round(c, 2)} above ${tfs} ${L} (+${B})`);
-          if (r.modes.retest) this.breaks.push({ price: L, dir: 1, n: this.candleN, tfs });
+          if (r.modes.retest) this.breaks.push({ price: L, dir: 1, n: this.candleN, tfs, away: c > L + Z });
         } else if (c < L - B && prevC >= L - B) {
           if (r.modes.breakout && r.closeEntry) add("PE", "BREAKOUT", L, tfs, `candle closed ${round(c, 2)} below ${tfs} ${L} (-${B})`);
-          if (r.modes.retest) this.breaks.push({ price: L, dir: -1, n: this.candleN, tfs });
+          if (r.modes.retest) this.breaks.push({ price: L, dir: -1, n: this.candleN, tfs, away: c < L - Z });
         }
       }
       // ---- bounce ----
@@ -450,8 +454,14 @@ class LevelsDaySim extends PivotBasedDaySim {
     return true;
   }
 
+  /** the other side exited earlier in this same minute: nothing can fill before that tick */
+  beforeExit() {
+    const x = this.lastExit;
+    return !!x && x.now === this.now && this.t < x.t - 1e-9;
+  }
+
   canEnter(leg) {
-    if (!super.canEnter(leg)) return false;
+    if (!super.canEnter(leg) || this.beforeExit()) return false;
     if (this.legs[leg.name === "CE" ? "PE" : "CE"].position) return false; // one position at a time
     const max = this.rules.maxTrades;
     if (max !== null && this.trades.length >= max) return false;
@@ -511,7 +521,12 @@ class LevelsDaySim extends PivotBasedDaySim {
   onCandleClose(leg, candle, sig, opt) {
     if (leg.position) return false; // exits are read on the exit-timeframe candles
     const s = this.sig;
-    if (!s || s.side !== leg.name || !this.canEnter(leg) || !this.confirmOk(leg)) return false;
+    if (!s || s.side !== leg.name || !this.confirmOk(leg)) return false;
+    if (this.beforeExit()) {
+      leg.deferred = { s, now: this.now }; // fills on the first tick at / after the exit
+      return false;
+    }
+    if (!this.canEnter(leg)) return false;
     this.enterWith(leg, sig, opt, s, "CANDLE", s.why);
     return false;
   }
@@ -548,6 +563,14 @@ class LevelsDaySim extends PivotBasedDaySim {
   // ---------- exits ----------
 
   onTick(leg, sig, opt, closed = null) {
+    const d = leg.deferred;
+    if (d) {
+      if (d.now !== this.now) leg.deferred = null;
+      else if (!this.beforeExit()) {
+        leg.deferred = null;
+        if (!leg.position && !leg.tradingDisabled && !this.dayClosed && this.canEnter(leg) && this.confirmOk(leg)) this.enterWith(leg, sig, opt, d.s, "CANDLE", d.s.why);
+      }
+    }
     if (closed?.x && leg.position && !leg.tradingDisabled && !leg.rolling && this.now < TRADE_END) {
       const [, , , xc] = closed.x;
       const px = opt ?? leg.ltp;
@@ -572,6 +595,7 @@ class LevelsDaySim extends PivotBasedDaySim {
 
   exitPosition(leg, price, reason, kind) {
     super.exitPosition(leg, price, reason, kind);
+    this.lastExit = { now: this.now, t: this.t };
     const pnl = this.trades[this.trades.length - 1].pnl;
     const stopLike = pnl < 0 && ["SL", "TRADE_SL", "TRAIL"].includes(kind);
     if ((stopLike && !this.rules.reentrySl) || (kind === "TARGET" && !this.rules.reentryTarget)) leg.tradingDisabled = true;
