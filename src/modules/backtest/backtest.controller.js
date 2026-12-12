@@ -12,6 +12,7 @@ import * as supertrendEma1minService from "./supertrendEma1min.service.js";
 import * as pivotCumService from "./pivotCumulative.service.js";
 import * as rangeTracingService from "./rangeTracing.service.js";
 import * as supertrendStrategyService from "./supertrendStrategy.service.js";
+import * as heikinAshiService from "./heikinAshi.service.js";
 import * as reversalStrategyService from "./reversalStrategy.service.js";
 import * as sdFibService from "./sdFibBuyAbove.service.js";
 import * as futuresPvService from "./futuresPivotVwap.service.js";
@@ -140,6 +141,7 @@ const RANGE_JOBS = {
   nifty_first_candle_line_option_buying: { run: firstLineService.runNiftyFirstCandleLineBacktest, validate: firstLineService.validateFirstCandleLineOptions },
   nifty_futures_pivot_vwap_option_buying: { run: futuresPvService.runNiftyFuturesPivotVwapBacktest, validate: futuresPvService.validateFuturesPivotVwapOptions },
   range_tracing_strategy: { run: rangeTracingService.runRangeTracingBacktest, validate: rangeTracingService.validateRangeTracingOptions },
+  nifty_heikin_ashi_option_buying: { run: heikinAshiService.runHeikinAshiBacktest, validate: heikinAshiService.validateHeikinAshiOptions },
   nifty_supertrend_option_buying: { run: supertrendStrategyService.runSupertrendStrategyBacktest, validate: supertrendStrategyService.validateSupertrendOptions },
   nifty_reversal_levels_option_buying: { run: reversalStrategyService.runReversalLevelsBacktest, validate: reversalStrategyService.validateLevelsOptions },
   pivot_option_buying_cum: { run: pivotCumService.runPivotOptionBuyingCumRangeBacktest, validate: pivotCumService.validateCumOptions },
@@ -209,6 +211,10 @@ export const startRangeTracingJob = startRangeJob("range_tracing_strategy");
 // POST /api/backtest/nifty_supertrend_option_buying and /start
 export const niftySupertrendOptionBuying = runBacktest(supertrendStrategyService.runSupertrendStrategyBacktest);
 export const startSupertrendStrategyJob = startRangeJob("nifty_supertrend_option_buying");
+
+// POST /api/backtest/nifty_heikin_ashi_option_buying and /start
+export const niftyHeikinAshiOptionBuying = runBacktest(heikinAshiService.runHeikinAshiBacktest);
+export const startHeikinAshiJob = startRangeJob("nifty_heikin_ashi_option_buying");
 
 // POST /api/backtest/nifty_reversal_levels_option_buying and /start
 export const niftyReversalLevelsOptionBuying = runBacktest(reversalStrategyService.runReversalLevelsBacktest);

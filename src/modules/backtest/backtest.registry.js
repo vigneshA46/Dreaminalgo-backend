@@ -7,6 +7,7 @@
 import { runPivotOptionBuyingCumRangeBacktest } from "./pivotCumulative.service.js";
 import { runRangeTracingBacktest } from "./rangeTracing.service.js";
 import { runSupertrendStrategyBacktest } from "./supertrendStrategy.service.js";
+import { runHeikinAshiBacktest } from "./heikinAshi.service.js";
 import { runReversalLevelsBacktest } from "./reversalStrategy.service.js";
 import { runNiftyOptionPivotBufferBacktest } from "./pivotBuffer.service.js";
 import { runNiftyOptionPivotFixedTargetBacktest } from "./pivotFixedTarget.service.js";
@@ -30,6 +31,13 @@ import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
+  nifty_heikin_ashi_option_buying: {
+    title: "Heikin_ashi_strategy",
+    description:
+      "NIFTY intraday option buying on the Heikin Ashi candles of the NIFTY index (1 / 3 / 5 / 15-min): a green candle buys a CE, a red candle buys a PE, strike chosen at entry (ATM / ITM / OTM / LTP). " +
+      "Stop = the signal candle's low (CE) / high (PE), then each next candle's low / high, never backwards. 1 lot, one position at a time, trade start and square-off time, day MTM target / SL.",
+    run: runHeikinAshiBacktest,
+  },
   nifty_reversal_levels_option_buying: {
     title: "Reversal_levels_strategy",
     description:
