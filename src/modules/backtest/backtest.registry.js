@@ -34,8 +34,8 @@ export const BACKTEST_STRATEGIES = {
   nifty_heikin_ashi_option_buying: {
     title: "Heikin_ashi_strategy",
     description:
-      "NIFTY intraday option buying on the Heikin Ashi candles of the NIFTY index (1 / 3 / 5 / 15-min): a green candle buys a CE, a red candle buys a PE, strike chosen at entry (ATM / ITM / OTM / LTP). " +
-      "Stop = the signal candle's low (CE) / high (PE), then each next candle's low / high, never backwards. 1 lot, one position at a time, trade start and square-off time, day MTM target / SL.",
+      "NIFTY intraday option buying on the Heikin Ashi chart of each option (1 / 3 / 5 / 15-min), strike picked at 09:16 (ATM / ITM / OTM / LTP): a green candle with open = low buys at the next candle's open. " +
+      "Stop = the low of the last red candle with open = high before it; a later red candle with open = high exits at the next candle's open. 1 lot, one position at a time, trade start and square-off time, day MTM target / SL.",
     run: runHeikinAshiBacktest,
   },
   nifty_reversal_levels_option_buying: {

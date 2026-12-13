@@ -1,22 +1,25 @@
 /**
  * BACKTEST — Heikin_ashi_strategy  (key: nifty_heikin_ashi_option_buying)
  *
- * Intraday. Signals come from the Heikin Ashi candles of the NIFTY index, NIFTY options are bought (1 lot, one position
- * at a time). It runs on the engine of the Pivot_based_buying_strategy (pivotBased.service.js): strike choice, day
- * limits and the tick-path simulation are the same code.
+ * Intraday. Signals come from the Heikin Ashi candles of each option's OWN chart (CE and PE), options are only bought
+ * (1 lot, one position at a time). It runs on the engine of the Pivot_based_buying_strategy (pivotBased.service.js):
+ * strike choice, day limits and the tick-path simulation are the same code. The strike of each side is picked at 09:16
+ * and kept for the day.
  *
- * CANDLES  Heikin Ashi of 1 / 3 / 5 / 15-min NIFTY candles (aligned to 09:15), running over the previous trading days
- *          + today without a break (like a chart): close = (O+H+L+C)/4, open = (previous HA open + close)/2
- * ENTRY    a candle completes while flat: green (close above open) -> buy CE, red -> buy PE; filled at the next tick.
+ * CANDLES  Heikin Ashi of 1 / 3 / 5 / 15-min option candles (aligned to 09:15), running over the previous trading day
+ *          + today of that strike: close = (O+H+L+C)/4, open = (previous HA open + close)/2
+ *          "Equal" below means equal as the chart shows the prices (2 decimals).
+ * ENTRY    a green candle with no lower wick (open = low) completes while flat -> buy at the next candle's open.
  *          Only between the trade start time and the square-off time.
- * STOP     CE: the low of the signal candle; PE: its high (Heikin Ashi values, on the NIFTY chart). Every candle that
- *          completes after it moves the stop to its low (CE) / high (PE), never backwards. Hit on a tick.
- * EXIT     that stop, the day MTM target / SL, or the square-off time.
+ * STOP     the low of the last red candle with no upper wick (open = high) before the signal candle, today. Fixed, hit
+ *          on a tick. No such candle, or its low is not below the entry price: the trade has no stop.
+ * EXIT     a red candle with no upper wick completes -> sell at the next candle's open; also the stop, the day MTM
+ *          target / SL and the square-off time.
  */
 
 import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE } from "./backtest.service.js";
 import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
-import { indexChart, indexMarkers, optionTradeCharts } from "./charts.js";
+import { optionTradeCharts } from "./charts.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
 import { buildCandles } from "./emaRetest.service.js";
@@ -36,6 +39,8 @@ export const HA_DEFAULTS = {
 const START_MIN = "09:16";
 const END_MAX = "15:14"; // the engine's last trading minute
 const isTime = (x) => typeof x === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(x);
+const EPS = 1e-6;
+const hhmmOf = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 
 /** Heikin Ashi candle of a normal candle; prev = the previous Heikin Ashi candle (null for the very first) */
 export function haCandle(c, prev) {
@@ -43,6 +48,11 @@ export function haCandle(c, prev) {
   const open = prev ? (prev.open + prev.close) / 2 : (c.open + c.close) / 2;
   return { open, close, high: Math.max(c.high, open, close), low: Math.min(c.low, open, close) };
 }
+
+/** green with no lower wick: the entry candle */
+export const isStrongBull = (h) => h.close > h.open && round(h.open, 2) === round(h.low, 2);
+/** red with no upper wick: the exit candle and the stop candle */
+export const isStrongBear = (h) => h.close < h.open && round(h.open, 2) === round(h.high, 2);
 
 // =========================
 // OPTIONS
@@ -64,7 +74,7 @@ export function haRules(raw = {}) {
   let pivot = null;
   try {
     pivot = pivotRules({
-      mode: "index",
+      mode: "option",
       timeframe: pick("timeframe"),
       strikeMode: pick("strikeMode"),
       strike: pick("strike"),
@@ -72,6 +82,7 @@ export function haRules(raw = {}) {
       ltpValue: pick("ltpValue"),
       dayTarget: pick("dayTarget"),
       daySl: pick("daySl"),
+      strikeChange: { enabled: false },
       buffer: { enabled: false, value: 1 },
       slType: "tick",
       slBuffer: 0,
@@ -97,11 +108,12 @@ export const validateHeikinAshiOptions = (options) => {
 // =========================
 
 class HeikinAshiDaySim extends PivotBasedDaySim {
+  static indexHistoryDays = 0;
   static rulesFrom(options) {
     return haRules(options);
   }
   static wantsPrev() {
-    return false; // only the index is used
+    return true; // the previous day's candles of the strike warm up its Heikin Ashi
   }
   static wantsPrev2() {
     return false;
@@ -109,36 +121,44 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
 
   constructor(...args) {
     super(...args);
-    this.haBy = new Map(); // candle start "HH:MM" -> Heikin Ashi candle of today
-    this.stopAt = new Map(); // candle start "HH:MM" -> stop in force during that candle (chart)
-    this.cur = null; // the last completed Heikin Ashi candle
+    this.series = new Map(); // `${side}-${strike}` -> today's Heikin Ashi candles of that contract
+    this.stopAt = new Map(); // `${side}-${strike}` -> Map(candle start -> stop in force), for the chart
+    this.closedStart = null; // start (minutes of day) of the candle that just completed
   }
 
-  setup() {
-    if (!Object.keys(this.index).length) return { error: "no NIFTY index data for this day" };
-    const tf = this.rules.timeframe;
-    let prev = null;
-    for (const d of this.history) for (const c of buildCandles(d.bars, tf)) prev = haCandle(c, prev);
-    for (const c of buildCandles(this.index, tf)) {
-      prev = haCandle(c, prev);
-      this.haBy.set(c.start, { ...prev, start: c.start, end: c.end });
+  seriesFor(side, strike) {
+    const key = `${side}-${strike}`;
+    let rows = this.series.get(key);
+    if (!rows) {
+      const tf = this.rules.timeframe;
+      let prev = null;
+      const before = this.prev?.[side]?.get(strike);
+      if (before) for (const c of buildCandles(before, tf)) prev = haCandle(c, prev);
+      rows = buildCandles(this.data[side].get(strike) || {}, tf).map((c) => {
+        prev = haCandle(c, prev);
+        return { ...prev, start: c.start, end: c.end };
+      });
+      this.series.set(key, rows);
     }
-    for (const leg of Object.values(this.legs)) {
-      leg.levels = [];
-      leg.firstLevels = [];
-      leg.skipFirstCandle = false;
-    }
-    return { start: "09:15" };
+    return rows;
   }
 
-  /** remembers which candle just completed */
+  /** no pivots: any strike with a price can be traded */
+  buildSelection(side, strike, ltp) {
+    return { strike, ltp, ohlc: null, levels: [] };
+  }
+
+  applyContract(leg, sel) {
+    super.applyContract(leg, sel);
+    leg.skipFirstCandle = false; // the candles are built from the full day, the first one is complete
+    leg.haStop = null;
+    leg.slCandle = null;
+  }
+
   feed(leg, bar) {
     const kPrev = leg.bucket ? leg.bucket.k : null;
     const out = super.feed(leg, bar);
-    if (out?.candle && kPrev !== null) {
-      const m = 555 + kPrev * this.rules.timeframe;
-      this.cur = this.haBy.get(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`) || null;
-    }
+    this.closedStart = out?.candle && kPrev !== null ? 555 + kPrev * this.rules.timeframe : null;
     return out;
   }
 
@@ -159,42 +179,61 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
     super.onTick(leg, sig, opt, closed);
   }
 
-  // ---------- entry and stop ----------
+  // ---------- entry, stop and exit ----------
 
   canEnter(leg) {
     return super.canEnter(leg) && !this.legs[leg.name === "CE" ? "PE" : "CE"].position; // one position at a time
   }
 
+  markStop(leg) {
+    if (leg.haStop === null) return;
+    const key = `${leg.name}-${leg.strike}`;
+    if (!this.stopAt.has(key)) this.stopAt.set(key, new Map());
+    this.stopAt.get(key).set(hhmmOf(this.closedStart + this.rules.timeframe), round(leg.haStop, 2)); // the candle forming now
+  }
+
+  /** called on the first tick after a candle completed, so orders here fill at the next candle's open */
   onCandleClose(leg, candle, sig, opt) {
-    const ha = this.cur;
-    if (!ha) return false;
-    const ce = leg.name === "CE";
+    if (this.closedStart === null) return false;
+    const rows = this.seriesFor(leg.name, leg.strike);
+    const start = hhmmOf(this.closedStart);
+    const i = rows.findIndex((r) => r.start === start);
+    if (i < 0) return false;
+    const ha = rows[i];
+
     if (leg.position) {
-      // the stop moves to this candle's low / high, never backwards
-      const level = ce ? ha.low : ha.high;
-      if (ce ? level > leg.haStop : level < leg.haStop) leg.haStop = level;
-      this.stopAt.set(ha.end, leg.haStop);
+      if (isStrongBear(ha)) {
+        this.exitPosition(leg, opt, `${ha.start}-${ha.end} red Heikin Ashi candle with open = high (${round(ha.open, 2)})`, "SIGNAL");
+        return true;
+      }
+      this.markStop(leg);
       return false;
     }
-    const match = ce ? ha.close > ha.open : ha.close < ha.open;
-    if (!match || !this.canEnter(leg)) return false;
-    const stop = ce ? ha.low : ha.high;
-    if (ce ? sig <= stop : sig >= stop) {
-      this.log("SKIP", `${leg.name} entry skipped: NIFTY ${round(sig, 2)} is already beyond the stop ${round(stop, 2)}`, { side: leg.name });
-      return false;
+
+    if (!isStrongBull(ha) || !this.canEnter(leg)) return false;
+    let slCandle = null;
+    for (let k = i - 1; k >= 0; k--) {
+      if (isStrongBear(rows[k])) {
+        slCandle = rows[k];
+        break;
+      }
     }
-    leg.haStop = stop;
-    const why = `${ha.start}-${ha.end} Heikin Ashi candle ${ce ? "green" : "red"} (open ${round(ha.open, 2)}, close ${round(ha.close, 2)}); stop = its ${ce ? "low" : "high"} ${round(stop, 2)}`;
-    if (this.openTrade(leg, sig, opt, ["Signal candle", round(stop, 2)], why, "CANDLE")) {
-      leg.initialStop = stop;
-      this.stopAt.set(ha.end, stop);
-    }
+    const usable = slCandle !== null && slCandle.low < sig - EPS;
+    leg.haStop = usable ? slCandle.low : null;
+    leg.slCandle = usable ? slCandle.start : null;
+    const stopText = usable
+      ? `stop = low ${round(slCandle.low, 2)} of the ${slCandle.start} red candle`
+      : slCandle
+        ? `no stop (the ${slCandle.start} red candle's low ${round(slCandle.low, 2)} is not below the price)`
+        : "no stop (no earlier red candle with open = high)";
+    const why = `${ha.start}-${ha.end} green Heikin Ashi candle with open = low (${round(ha.open, 2)}); ${stopText}`;
+    if (this.openTrade(leg, sig, opt, ["SL candle low", usable ? round(slCandle.low, 2) : "-"], why, "CANDLE")) this.markStop(leg);
     return false;
   }
 
-  /** the engine's tick stop reads the trailing Heikin Ashi level */
+  /** the engine's tick stop; -Infinity = this trade has no stop */
   slRef(leg) {
-    return ["Heikin Ashi stop", round(leg.haStop, 2)];
+    return leg.haStop === null ? ["No stop", -Infinity] : [`${leg.slCandle} red candle low`, round(leg.haStop, 2)];
   }
 
   updateTouch() {} // no pivots to touch
@@ -204,7 +243,7 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
   }
 
   tradeExtras(leg) {
-    return { action: "BUY", initialStop: round(leg.initialStop ?? leg.haStop, 2), stopAtExit: round(leg.haStop, 2) };
+    return { action: "BUY", initialStop: leg.haStop === null ? null : round(leg.haStop, 2), stopCandle: leg.slCandle };
   }
 
   // ---------- day ----------
@@ -218,7 +257,7 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
       const order = this.legs.PE.position && !this.legs.CE.position ? ["PE", "CE"] : ["CE", "PE"];
       for (const side of order) {
         const leg = this.legs[side];
-        const bar = this.index[hhmm];
+        const bar = this.data[side].get(leg.strike)?.[hhmm];
         if (bar) this.runBar(leg, bar);
         else if (hhmm >= this.rules.squareOff) {
           this.t = 0;
@@ -231,25 +270,25 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
     return null;
   }
 
+  /** Heikin Ashi charts of both sides' options (also a side without a trade), with the stop */
   dayExtras() {
     const tf = this.rules.timeframe;
-    const rows = [...this.haBy.values()].map((h) => ({
-      time: h.start, end: h.end, open: round(h.open, 2), high: round(h.high, 2), low: round(h.low, 2), close: round(h.close, 2),
-      stop: this.stopAt.has(h.start) ? round(this.stopAt.get(h.start), 2) : null,
-    }));
-    return {
-      charts: [
-        indexChart({
-          title: `NIFTY ${tf}-min Heikin Ashi`,
-          subtitle: "Heikin Ashi candles of the NIFTY index with the trailing stop; entries and exits are the traded options",
-          tf,
-          rows,
-          lines: [{ name: "Stop (candle low / high)", color: "#7048e8", key: "stop", width: 1.6 }],
-          markers: indexMarkers(this.trades),
-        }),
-        ...optionTradeCharts(this.data, this.trades, tf),
-      ],
-    };
+    const charts = optionTradeCharts(this.data, this.trades, tf);
+    for (const side of ["CE", "PE"]) {
+      const { strike } = this.legs[side];
+      if (!charts.some((c) => c.id === `opt-${side}-${strike}`)) {
+        charts.push({ id: `opt-${side}-${strike}`, title: `${side} ${strike} · ${tf}-min`, tf, candles: [], lines: [], levels: [], markers: [] });
+      }
+    }
+    for (const c of charts) {
+      const [side, strike] = c.id.replace(/^opt-/, "").split("-");
+      const stops = this.stopAt.get(`${side}-${strike}`);
+      c.candles = this.seriesFor(side, Number(strike)).map((h) => ({ time: h.start, end: h.end, open: round(h.open, 2), high: round(h.high, 2), low: round(h.low, 2), close: round(h.close, 2) }));
+      c.title = `${c.title} · Heikin Ashi`;
+      c.subtitle = "the option's own chart: signals, entries and exits";
+      if (stops) c.lines = [{ name: "Stop (red candle low)", color: "#7048e8", values: c.candles.map((x) => stops.get(x.time) ?? null) }];
+    }
+    return { charts };
   }
 }
 
@@ -268,7 +307,8 @@ export async function runHeikinAshiBacktest(input) {
       const trades = ok.flatMap((d) => d.trades);
       const by = (k) => trades.filter((t) => t.exitType === k);
       const net = (a) => inr(a.reduce((x, t) => x + t.pnl, 0));
-      lines.push(`Exits: ${by("SL").length} candle stop (net ${net(by("SL"))}), ${by("FORCE").length} square off / day limit (net ${net(by("FORCE"))}).`);
+      lines.push(`Exits: ${by("SIGNAL").length} red candle (net ${net(by("SIGNAL"))}), ${by("SL").length} stop (net ${net(by("SL"))}), ${by("FORCE").length} square off / day limit (net ${net(by("FORCE"))}).`);
+      lines.push(`${trades.filter((t) => t.initialStop === null).length} of ${trades.length} trades had no stop (no usable earlier red candle).`);
     }
     return {
       success: run.success,
@@ -278,10 +318,11 @@ export async function runHeikinAshiBacktest(input) {
         toDate: input.toDate,
         lotSize: LOTSIZE,
         lots: 1,
-        description: "Heikin Ashi of the NIFTY index: a green candle buys a CE, a red candle buys a PE; the strike is chosen at the entry",
+        description: "Heikin Ashi of each option's own chart: a green candle with open = low buys at the next candle's open",
         candleMinutes: rules.timeframe,
-        strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY at the entry` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
-        stopLoss: "signal candle low (CE) / high (PE), then each completed candle's low / high, never backwards; hit on a tick of the NIFTY",
+        strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} picked at 09:16` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue} at 09:16`,
+        stopLoss: "low of the last red candle with open = high before the signal candle (today); no stop when there is none below the price",
+        exit: "a red candle with open = high: sold at the next candle's open",
         tradeStart: rules.tradeStart,
         squareOff: rules.squareOff,
         dayTarget: rules.dayTarget,
