@@ -27,11 +27,18 @@
  *            upper line / the broken line); index mode sells a PE on a break above and a CE on a break below. Profit is
  *            entry - exit, so a target is below the entry and a stop above it; trailing, per-trade stop, day limits and
  *            the EMA / VWAP side (sell below it) are mirrored the same way.
+ * CANDLES    normal or Heikin Ashi (signal, stop, trailing and indicators read them; fills are always real prices).
+ *            Heikin Ashi can also draw the range. Entry after 1 or 2 matching candles. entryLine "none": no range, the
+ *            candle colour gives the entry and the signal candle's low / high is the stop (rangeSeries.js)
+ * INDICATORS Supertrend, RSI, Hull MA, EMAs (above all, or in crossover order): every enabled one must agree
+ * ALSO       re-arm by retest or by a colour change, candle trail (previous / second-previous low or high with a buffer),
+ *            exit after N opposite candles, per-side trade limit, one position at a time, trade start / square-off time
  * LOTS       start lot, +N lots after every M-th stop in a row (or after every M-th target in a row), max lot
  */
 
-import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE, TRADE_START, TRADE_END } from "./backtest.service.js";
+import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE, TRADE_END } from "./backtest.service.js";
 import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
+import { buildSeries, haRangeBars } from "./rangeSeries.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
@@ -49,6 +56,20 @@ const SELECT_BAR = "09:16";
 export const RANGE_DEFAULTS = {
   mode: "option", // option | index
   tradeType: "buy", // buy | sell (selling = the mirror image: the option is sold short)
+  candleType: "normal", // normal | heikin (the candles the entry, stop, trailing and indicators read; fills stay real prices)
+  rangeCandle: "normal", // Heikin Ashi type only: draw the range from normal | heikin candles
+  entryLine: "range", // range | none (no range: the candle colour alone gives the entry)
+  confirmCandles: 1, // candles in a row that must match before the entry: 1 single | 2 double
+  rearmMode: "retest", // retest (touch of the line) | colour (an opposite candle, then the entry condition again)
+  maxPerSide: { enabled: false, value: 3 }, // trades per side (CE / PE) per day
+  onePosition: false, // true: CE and PE are never open together
+  colourExit: { enabled: false, value: 2 }, // exit after N opposite candles in a row
+  tradeStart: "09:17",
+  squareOff: "15:14",
+  supertrend: { enabled: false, period: 10, factor: 1.5 }, // the indicators: every enabled one must agree
+  rsi: { enabled: false, length: 14, level: 50 }, // long above the level, short below it
+  hull: { enabled: false, length: 20 },
+  emas: { enabled: false, lengths: [9, 21], crossover: false },
   timeframe: 1, // candles that decide the close entry / confirmation
   tracking: { kind: "candle", start: "09:15", tf: 15, from: "09:15", to: "09:30" }, // candle: start + tf | time: from - to
   basis: "highlow", // highlow | openclose | close | open | high | low
@@ -73,7 +94,7 @@ export const RANGE_DEFAULTS = {
   lotIncrease: { enabled: false, value: 1 },
   lotIncreaseEvery: 2,
   lotIncreaseOn: "sl", // sl: after every M-th stop in a row | target: after every M-th target in a row
-  trail: { mode: "off", start: 20, step: 10, haTimeframe: 5 },
+  trail: { mode: "off", start: 20, step: 10, haTimeframe: 5, candle: "previous", buffer: 0 }, // mode candle: previous | previous2
   confirm: { type: "off", period: 20 },
   noEntry: { enabled: false, ranges: [{ from: "12:00", to: "13:30" }] },
   dayTarget: { enabled: false, value: 5000 },
@@ -106,7 +127,11 @@ export function rangeRules(raw = {}) {
   }
   const sideTarget = String(merged.sideTarget).toLowerCase();
   if (!["trade", "none"].includes(sideTarget)) errors.push("options.sideTarget must be trade or none");
-  const forPivot = { ...merged, sideTarget: sideTarget === "trade" ? "trade" : "none", buffer: { enabled: false, value: 1 }, pivotDay: "current" };
+  const candleTrailOn = String(merged.trail?.mode).toLowerCase() === "candle";
+  const forPivot = {
+    ...merged, sideTarget: sideTarget === "trade" ? "trade" : "none", buffer: { enabled: false, value: 1 }, pivotDay: "current",
+    ...(candleTrailOn ? { trail: { mode: "off" }, slBuffer: 0 } : {}), // the candle trail has its own buffer
+  };
   let pivot = null;
   try {
     pivot = pivotRules(forPivot);
@@ -168,10 +193,72 @@ export function rangeRules(raw = {}) {
     else maxTrades = v;
   }
 
+  const oneOf = (k, allowed) => {
+    const v = String(merged[k]).toLowerCase();
+    if (!allowed.includes(v)) errors.push(`options.${k} must be ${allowed.join(" or ")}`);
+    return v;
+  };
+  const whole = (v, label, min, max) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < min || n > max) errors.push(`${label} must be a whole number from ${min} to ${max}`);
+    return n;
+  };
+  const block = (k) => {
+    const v = merged[k] && typeof merged[k] === "object" ? merged[k] : {};
+    if (typeof v.enabled !== "boolean") errors.push(`options.${k}.enabled must be true or false`);
+    return v.enabled === true ? v : null;
+  };
+  const candleType = oneOf("candleType", ["normal", "heikin"]);
+  const rangeCandle = oneOf("rangeCandle", ["normal", "heikin"]);
+  const entryMode = oneOf("entryLine", ["range", "none"]);
+  const rearmMode = oneOf("rearmMode", ["retest", "colour"]);
+  const confirmCandles = whole(merged.confirmCandles, "options.confirmCandles", 1, 2);
+  const side = block("maxPerSide");
+  const maxPerSide = side ? whole(side.value, "options.maxPerSide.value", 1, 100) : null;
+  if (typeof merged.onePosition !== "boolean") errors.push("options.onePosition must be true or false");
+  const ce = block("colourExit");
+  const colourExit = ce ? whole(ce.value, "options.colourExit.value", 1, 20) : null;
+  const { tradeStart, squareOff } = merged;
+  if (!isTime(tradeStart) || tradeStart < "09:16") errors.push("options.tradeStart must be a time from 09:16 (HH:MM)");
+  if (!isTime(squareOff) || squareOff > TRADE_END) errors.push(`options.squareOff must be a time up to ${TRADE_END} (HH:MM)`);
+  if (isTime(tradeStart) && isTime(squareOff) && tradeStart >= squareOff) errors.push("options.tradeStart must be before options.squareOff");
+
+  const st = block("supertrend");
+  const supertrend = st ? { period: whole(st.period, "options.supertrend.period", 1, 100), factor: Number(st.factor) } : null;
+  if (supertrend && !(supertrend.factor > 0 && supertrend.factor <= 20)) errors.push("options.supertrend.factor must be a number above 0 and up to 20");
+  const rs = block("rsi");
+  const rsi = rs ? { length: whole(rs.length, "options.rsi.length", 2, 200), level: Number(rs.level) } : null;
+  if (rsi && !(rsi.level > 0 && rsi.level < 100)) errors.push("options.rsi.level must be between 0 and 100");
+  const hu = block("hull");
+  const hull = hu ? { length: whole(hu.length, "options.hull.length", 2, 500) } : null;
+  const em = block("emas");
+  let emas = null;
+  if (em) {
+    const list = Array.isArray(em.lengths) ? [...new Set(em.lengths.map(Number))].sort((a, b) => a - b) : [];
+    if (!list.length || list.length > 5 || list.some((n) => !Number.isInteger(n) || n < 1 || n > 500)) errors.push("options.emas.lengths must be 1 to 5 different lengths from 1 to 500");
+    if (typeof em.crossover !== "boolean") errors.push("options.emas.crossover must be true or false");
+    else if (em.crossover && list.length < 2) errors.push("options.emas.crossover needs at least two lengths");
+    emas = { lengths: list, crossover: em.crossover === true };
+  }
+
+  let candleTrail = null;
+  if (candleTrailOn) {
+    const which = String(merged.trail.candle).toLowerCase();
+    if (!["previous", "previous2"].includes(which)) errors.push("options.trail.candle must be previous or previous2");
+    const b = Number(merged.trail.buffer);
+    if (!Number.isFinite(b) || b < 0) errors.push("options.trail.buffer must be 0 or more points");
+    candleTrail = { back: which === "previous2" ? 2 : 1, buffer: b };
+  }
+  const noRange = entryMode === "none";
+  if (noRange && closeEntry === false) errors.push("options.closeEntry must be on when there is no range line");
+
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
+  const heikin = candleType === "heikin";
   const single = ["close", "open", "high", "low"].includes(basis);
   return {
-    ...pivot, buffer, candleEntry: closeEntry, closeEntry, sideTarget: pivot.sideTarget,
+    ...pivot, buffer: noRange ? null : buffer, candleEntry: closeEntry, closeEntry, sideTarget: pivot.sideTarget,
+    heikin, rangeHeikin: heikin && rangeCandle === "heikin", noRange, confirmCandles, rearmMode, maxPerSide,
+    onePosition: merged.onePosition, colourExit, tradeStart, squareOff, supertrend, rsi, hull, emas, candleTrail,
     range: { kind, from, to, basis, single },
     slLine: single ? "entry" : slLine, lotIncreaseOn,
     allowReentry: merged.allowReentry, maxTrades,
@@ -195,7 +282,8 @@ class RangeTracingDaySim extends PivotBasedDaySim {
   static wantsPrev(options) {
     try {
       const r = rangeRules(options);
-      return r.mode === "option" && r.confirm?.type === "ema"; // the EMA is warmed up on the previous day's candles
+      // Heikin Ashi candles and the indicators are warmed up on the previous day's candles
+      return r.mode === "option" && (r.confirm?.type === "ema" || r.heikin || !!(r.supertrend || r.rsi || r.hull || r.emas));
     } catch {
       return true;
     }
@@ -209,18 +297,97 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     this.ranges = new Map(); // `${side}-${strike}` -> range of the contract that was traded / watched
     this.indexRange = null;
     this.closedStart = null;
+    this.series = new Map(); // "idx" or `${side}-${strike}` -> candles + indicators
+    this.stopAt = new Map(); // same key -> Map(candle start -> stop in force), for the chart
+  }
+
+  // ---------- candles and indicators ----------
+
+  keyOf(leg) {
+    return this.isIndex ? "idx" : `${leg.name}-${leg.strike}`;
+  }
+
+  prevBarsOf(side, strike) {
+    if (this.isIndex) return this.history.map((d) => d.bars);
+    const bars = this.prev?.[side]?.get(strike);
+    return bars ? [bars] : [];
+  }
+
+  seriesFor(side, strike) {
+    const key = this.isIndex ? "idx" : `${side}-${strike}`;
+    let s = this.series.get(key);
+    if (!s) {
+      const r = this.rules;
+      const today = this.isIndex ? this.index : this.data[side].get(strike);
+      s = buildSeries(this.prevBarsOf(side, strike), today, { tf: r.timeframe, heikin: r.heikin, supertrend: r.supertrend, rsi: r.rsi, hull: r.hull, emaLengths: r.emas?.lengths });
+      this.series.set(key, s);
+    }
+    return s;
+  }
+
+  /** position of the last candle that is complete by now (-1 when there is none) */
+  lastIndex(rows) {
+    let i = rows.length - 1;
+    while (i >= 0 && rows[i].today && rows[i].end > this.now) i--;
+    return i;
+  }
+
+  /** every enabled indicator agrees with the trade direction on the last completed candle */
+  indicatorsOk(leg) {
+    const { supertrend, rsi, hull, emas } = this.rules;
+    if (!supertrend && !rsi && !hull && !emas) return true;
+    const { rows } = this.seriesFor(leg.name, leg.strike);
+    const row = rows[this.lastIndex(rows)];
+    if (!row) return false;
+    const up = leg.dir > 0;
+    const beyond = (v) => v !== null && v !== undefined && (up ? row.c > v : row.c < v);
+    if (supertrend && !(row.st && row.st.dir === (up ? -1 : 1))) return false;
+    if (rsi && !(row.rsi !== null && (up ? row.rsi > rsi.level : row.rsi < rsi.level))) return false;
+    if (hull && !beyond(row.hull)) return false;
+    if (emas) {
+      const v = emas.lengths.map((n) => row.ema[n]);
+      if (emas.crossover) return v.every((x, i) => i === 0 || (up ? v[i - 1] > x : v[i - 1] < x));
+      return v.every(beyond);
+    }
+    return true;
+  }
+
+  confirmed(leg) {
+    return super.confirmed(leg) && this.indicatorsOk(leg);
+  }
+
+  /** the candle-trail stop from the last completed candle(s): low - buffer for a long signal, high + buffer for a short one */
+  candleLevel(leg) {
+    const { rows } = this.seriesFor(leg.name, leg.strike);
+    const { back, buffer } = this.rules.candleTrail;
+    const row = rows[this.lastIndex(rows) - (back - 1)];
+    if (!row) return null;
+    return round(leg.dir > 0 ? row.l - buffer : row.h + buffer, 2);
+  }
+
+  markStop(leg, start) {
+    const key = this.keyOf(leg);
+    if (!this.stopAt.has(key)) this.stopAt.set(key, new Map());
+    const sl = this.slRef(leg);
+    if (sl) this.stopAt.get(key).set(start, sl[1]);
   }
 
   // ---------- the range ----------
 
   /** range of a chart from its 1-min bars (object hh:mm -> [o, h, l, c, v]) over [from, to); null when the window has no bars */
-  makeRange(bars) {
-    const { from, to, basis, single } = this.rules.range;
-    const rows = [];
-    for (const hhmm of minutesBetween(from, "15:29")) {
-      if (hhmm >= to) break;
-      const b = bars?.[hhmm];
-      if (b) rows.push(b);
+  makeRange(bars, prevBars = []) {
+    const { from, to, basis, single, kind } = this.rules.range;
+    if (this.rules.noRange) return { lines: [], single: true, readyAt: "09:15", from: "09:15", to: "09:15", info: {} };
+    let rows = [];
+    if (this.rules.rangeHeikin) {
+      const tf = kind === "candle" ? toMin(to) - toMin(from) : this.rules.timeframe;
+      rows = haRangeBars(prevBars, bars, { kind, from, to, tf });
+    } else {
+      for (const hhmm of minutesBetween(from, "15:29")) {
+        if (hhmm >= to) break;
+        const b = bars?.[hhmm];
+        if (b) rows.push(b);
+      }
     }
     if (!rows.length) return null;
     const open = rows[0][0];
@@ -243,12 +410,12 @@ class RangeTracingDaySim extends PivotBasedDaySim {
 
   entryLine(leg) {
     const r = leg.range;
-    if (!r) return null;
+    if (!r || !r.lines.length) return null;
     return r.single ? r.lines[0] : leg.dir > 0 ? r.upper : r.lower;
   }
 
   buildSelection(side, strike, ltp) {
-    const range = this.makeRange(this.data[side].get(strike));
+    const range = this.makeRange(this.data[side].get(strike), this.prevBarsOf(side, strike));
     if (!range) return null;
     return { strike, ltp, ohlc: range.info, levels: range.lines, range };
   }
@@ -256,13 +423,15 @@ class RangeTracingDaySim extends PivotBasedDaySim {
   applyContract(leg, sel) {
     super.applyContract(leg, sel);
     leg.range = sel.range;
+    leg.matchRun = 0;
+    leg.needColour = false;
     this.ranges.set(`${leg.name}-${sel.strike}`, sel.range);
   }
 
   setup() {
     if (!this.isIndex) return super.setup();
     if (!Object.keys(this.index).length) return { error: "no NIFTY index data for this day" };
-    const range = this.makeRange(this.index);
+    const range = this.makeRange(this.index, this.history.map((d) => d.bars));
     if (!range) return { error: `no NIFTY bars between ${this.rules.range.from} and ${this.rules.range.to} for the range` };
     this.indexRange = range;
     for (const leg of Object.values(this.legs)) {
@@ -278,8 +447,26 @@ class RangeTracingDaySim extends PivotBasedDaySim {
   // ---------- rules that differ from the pivot strategy ----------
 
   /** no new entry before the range is complete */
+  inTradeWindow() {
+    return this.rules.tradeStart <= this.now && this.now < this.rules.squareOff;
+  }
+
+  onTick(leg, sig, opt, closed = null) {
+    if (this.now >= this.rules.squareOff) {
+      this.seq += 1;
+      leg.sigLtp = sig;
+      if (opt !== null) leg.ltp = opt;
+      this.squareOffAll(`TIME EXIT ${this.rules.squareOff}`);
+      return;
+    }
+    super.onTick(leg, sig, opt, closed);
+  }
+
   canEnter(leg) {
     if (!super.canEnter(leg) || !leg.range || this.now < leg.range.readyAt) return false;
+    if (this.rules.onePosition && this.legs[leg.name === "CE" ? "PE" : "CE"].position) return false;
+    const perSide = this.rules.maxPerSide;
+    if (perSide !== null && this.trades.filter((t) => t.side === leg.name).length + (leg.position ? 1 : 0) >= perSide) return false;
     const max = this.rules.maxTrades;
     if (max !== null) {
       const open = Object.values(this.legs).filter((l) => l.position).length;
@@ -288,18 +475,47 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     return true;
   }
 
+  /** the stop an entry would start with must not already be broken */
+  openTrade(leg, sig, opt, pivot, reason, type) {
+    const trail = this.rules.candleTrail;
+    let stop = null;
+    if (trail) stop = this.candleLevel(leg);
+    else if (this.rules.noRange) stop = pivot[1];
+    if (trail && stop === null) return false;
+    if (stop !== null && (leg.dir > 0 ? sig <= stop : sig >= stop)) {
+      this.log("SKIP", `${leg.name} entry skipped: ${round(sig, 2)} is already beyond the stop ${stop}`, { side: leg.name });
+      return false;
+    }
+    leg.candleStop = trail ? stop : null;
+    return super.openTrade(leg, sig, opt, pivot, reason, type);
+  }
+
   enterPosition(leg, ...args) {
     leg.hadTrade = true; // from now on a stop / target needs a fresh touch (re-arm rules)
     super.enterPosition(leg, ...args);
+    leg.oppCount = 0;
+    leg.matchRun = 0;
+    leg.initialStop = this.slRef(leg)?.[1] ?? null;
   }
 
   exitPosition(leg, price, reason, kind) {
-    super.exitPosition(leg, price, reason, kind);
-    if (kind === "TARGET" && !this.rules.allowReentry) leg.tradingDisabled = true; // no trade on this side after its target
+    const r = this.rules;
+    const k = kind === "SL" && r.candleTrail ? "TRAIL" : kind; // the candle trail counts as trailing (a profit resets the lots)
+    super.exitPosition(leg, price, reason, k);
+    leg.matchRun = 0;
+    leg.oppCount = 0;
+    const stopped = ["SL", "TRADE_SL", "TRAIL", "COLOUR"].includes(k);
+    if (k === "COLOUR") leg.armedPivot = null;
+    if (r.rearmMode === "colour" && (stopped || (k === "TARGET" && r.rearm))) {
+      leg.needColour = true; // an opposite candle has to be seen before the next entry
+      leg.armedPivot = null;
+    }
+    if (k === "TARGET" && !r.allowReentry) leg.tradingDisabled = true; // no trade on this side after its target
   }
 
-  /** the stop loss line: the other line of the range, or the broken line itself */
+  /** the stop loss line: the candle trail, the signal candle (no range), the other line of the range or the broken line */
   slRef(leg) {
+    if (this.rules.candleTrail && leg.candleStop !== null && leg.candleStop !== undefined) return ["Candle trail", leg.candleStop];
     const r = leg.range;
     if (!r || r.single || this.rules.slLine === "entry") return leg.entryPivot;
     return leg.dir > 0 ? r.lower : r.upper;
@@ -310,6 +526,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     const r = leg.range;
     return {
       action: leg.sgn > 0 ? "BUY" : "SELL",
+      initialStop: leg.initialStop,
       rangeHigh: r?.upper?.[1] ?? null,
       rangeLow: r?.single ? null : r?.lower?.[1] ?? null,
       slLine: sl ? `${sl[0]} ${sl[1]}` : null,
@@ -319,12 +536,17 @@ class RangeTracingDaySim extends PivotBasedDaySim {
 
   /** a touch of the entry line (after the range is complete) arms the entry */
   updateTouch(leg, sig) {
+    if (this.rules.noRange) return;
     const prev = leg.prevSig;
     if (!leg.range || this.now < leg.range.readyAt || leg.armedPivot) return;
     const line = this.entryLine(leg);
     if (!line) return;
     if (!leg.hadTrade) { // the day's first entry needs no touch: the moment the range is complete the line is armed
       leg.armedPivot = line;
+      return;
+    }
+    if (this.rules.rearmMode === "colour") { // no touch needed: armed again once the opposite candle has been seen
+      if (!leg.needColour) leg.armedPivot = line;
       return;
     }
     if (prev === null) return;
@@ -338,17 +560,75 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     return out;
   }
 
-  /** a candle that began before the range was complete takes no entry (its stop is still checked) */
+  /** does this candle count towards the entry: colour (Heikin Ashi / no range) and a close beyond the line */
+  matches(leg, [o, h, l, c], level) {
+    const up = leg.dir > 0;
+    const colour = up ? c > o : c < o;
+    if (level === null) return colour;
+    const beyond = up ? c > level : c < level;
+    if (this.rules.heikin) return colour && beyond;
+    const avg = (o + h + l + c) / 4; // the average price rule of the pivot strategy
+    return beyond && (up ? avg > level && avg < c : avg < level && avg > c);
+  }
+
+  /** a completed candle: stop / colour exit / candle trail of an open trade, otherwise the entry */
   onCandleClose(leg, candle, sig, opt) {
-    if (!leg.position && leg.range && this.closedStart !== null && this.closedStart < toMin(leg.range.readyAt)) {
-      leg.skipFirstCandle = false;
+    const r = this.rules;
+    const start = this.closedStart === null ? null : toHHMM(this.closedStart);
+    const row = r.heikin && start !== null ? this.seriesFor(leg.name, leg.strike).byStart.get(start) : null;
+    const [o, h, l, c] = row ? [row.o, row.h, row.l, row.c] : candle;
+    const up = leg.dir > 0;
+    const opposite = up ? c < o : c > o;
+    const name = r.heikin ? "Heikin Ashi candle" : "Candle";
+
+    if (leg.position) {
+      if (r.slType !== "tick" && !leg.trailOn) {
+        const pv = this.slRef(leg);
+        if (up ? c < pv[1] : c > pv[1]) {
+          this.exitPosition(leg, opt, `${name} close ${round(c, 2)} ${up ? "<" : ">"} ${pv[0]} ${pv[1]}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
+          if (opposite) leg.needColour = false;
+          return true;
+        }
+      }
+      if (r.colourExit !== null) {
+        leg.oppCount = opposite ? (leg.oppCount || 0) + 1 : 0;
+        if (leg.oppCount >= r.colourExit) {
+          this.exitPosition(leg, opt, `${r.colourExit} ${up ? "red" : "green"} ${r.heikin ? "Heikin Ashi " : ""}candle(s) in a row`, "COLOUR");
+          leg.needColour = false; // the colour has just changed
+          return true;
+        }
+      }
+      if (r.candleTrail) {
+        const level = this.candleLevel(leg); // never backwards
+        if (level !== null && (up ? level > leg.candleStop : level < leg.candleStop)) leg.candleStop = level;
+      }
+      if (start !== null) this.markStop(leg, toHHMM(this.closedStart + r.timeframe));
       return false;
     }
-    return super.onCandleClose(leg, candle, sig, opt);
+
+    if (leg.range && this.closedStart !== null && this.closedStart < toMin(leg.range.readyAt)) {
+      leg.skipFirstCandle = false; // a candle that began before the range was complete takes no entry
+      return false;
+    }
+    if (opposite) leg.needColour = false;
+    if (leg.skipFirstCandle) {
+      leg.skipFirstCandle = false; // the first candle after a (re)selection is partial
+      return false;
+    }
+    const pivot = r.noRange ? [up ? "Signal candle low" : "Signal candle high", round(up ? l : h, 2)] : leg.armedPivot;
+    leg.matchRun = pivot && this.matches(leg, [o, h, l, c], r.noRange ? null : pivot[1]) ? (leg.matchRun || 0) + 1 : 0;
+    if (!r.candleEntry || !pivot || leg.needColour || leg.matchRun < r.confirmCandles || !this.canEnter(leg) || !this.confirmed(leg)) return false;
+    const run = r.confirmCandles > 1 ? `${r.confirmCandles} in a row, ` : "";
+    const why = r.noRange
+      ? `${name} ${up ? "green" : "red"} (${run}open ${round(o, 2)}, close ${round(c, 2)})`
+      : `${name} close ${up ? ">" : "<"} ${pivot[0]} ${pivot[1]}${r.confirmCandles > 1 ? ` (${r.confirmCandles} in a row)` : ""}`;
+    if (this.openTrade(leg, sig, opt, pivot, why, "CANDLE") && start !== null) this.markStop(leg, toHHMM(this.closedStart + r.timeframe));
+    return false;
   }
 
   /** lots: after every M-th stop in a row (default, as the pivot strategy) or after every M-th target in a row */
   updateLots(leg, kind, tradePnl, stopKind) {
+    if (kind === "COLOUR") return this.updateLots(leg, "TRAIL", tradePnl, tradePnl < 0); // a profit resets, a loss counts as a stop
     if (this.rules.lotIncreaseOn === "sl") return super.updateLots(leg, kind, tradePnl, stopKind);
     const r = this.rules;
     const win = kind === "TARGET" || (kind === "TRAIL" && tradePnl >= 0);
@@ -362,7 +642,54 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     return undefined;
   }
 
+  // ---------- day ----------
+
+  run() {
+    if (!this.rules.onePosition) return super.run();
+    const prep = this.setup();
+    if (prep.error) return prep.error;
+    for (const hhmm of minutesBetween(prep.start, "15:29")) {
+      this.now = hhmm;
+      // the leg that holds the position goes first, so its exit frees the other side
+      const order = this.legs.PE.position && !this.legs.CE.position ? ["PE", "CE"] : ["CE", "PE"];
+      for (const side of order) {
+        const leg = this.legs[side];
+        if (leg.pending) this.finishRoll(leg);
+        const bar = this.isIndex ? this.index[hhmm] : this.data[side].get(leg.strike)?.[hhmm];
+        if (bar) this.runBar(leg, bar);
+        else if (hhmm >= this.rules.squareOff) {
+          this.t = 0;
+          this.onTick(leg, leg.sigLtp ?? leg.ltp, null);
+        }
+      }
+      if (this.dayClosed) break;
+    }
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.rules.squareOff}`);
+    return null;
+  }
+
   // ---------- report ----------
+
+  /** the signal chart's candles (Heikin Ashi when chosen), the indicator lines and the stop */
+  decorate(chart, side, strike) {
+    const r = this.rules;
+    const key = this.isIndex ? "idx" : `${side}-${strike}`;
+    const stops = this.stopAt.get(key);
+    if (!r.heikin && !r.supertrend && !r.rsi && !r.hull && !r.emas && !r.candleTrail && !r.noRange) return;
+    const { byStart } = this.seriesFor(side, strike);
+    const rows = chart.candles.map((x) => byStart.get(x.time));
+    if (r.heikin) {
+      chart.candles = chart.candles.map((x, i) => (rows[i] ? { time: x.time, end: x.end, open: round(rows[i].o, 2), high: round(rows[i].h, 2), low: round(rows[i].l, 2), close: round(rows[i].c, 2) } : x));
+      chart.title = `${chart.title} · Heikin Ashi`;
+    }
+    const line = (name, color, pick) => ({ name, color, values: rows.map((row) => { const v = row ? pick(row) : null; return v === null || v === undefined ? null : round(v, 2); }) });
+    const lines = [...(chart.lines || [])];
+    if (r.supertrend) lines.push(line(`Supertrend (${r.supertrend.period}, ${r.supertrend.factor})`, "#2f9e44", (row) => row.st?.value ?? null));
+    if (r.hull) lines.push(line(`Hull MA ${r.hull.length}`, "#1c7ed6", (row) => row.hull));
+    (r.emas?.lengths || []).forEach((n, i) => lines.push(line(`EMA ${n}`, ["#212529", "#f08c00", "#ae3ec9", "#0c8599", "#e8590c"][i], (row) => row.ema[n])));
+    if (stops) lines.push({ name: "Stop", color: "#7048e8", values: chart.candles.map((x) => stops.get(x.time) ?? null) });
+    chart.lines = lines;
+  }
 
   dayExtras() {
     const tf = this.rules.timeframe;
@@ -373,8 +700,10 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     if (!this.isIndex) {
       const charts = optionTradeCharts(this.data, this.trades, tf);
       for (const c of charts) {
+        const [side, strike] = c.id.replace(/^opt-/, "").split("-");
+        this.decorate(c, side, Number(strike));
         const range = this.ranges.get(c.id.replace(/^opt-/, ""));
-        if (range) {
+        if (range && range.lines.length) {
           c.levels = lv(range);
           c.subtitle = `traded option · range ${w.from}-${w.to}`;
         }
@@ -384,22 +713,21 @@ class RangeTracingDaySim extends PivotBasedDaySim {
         const leg = this.legs[side];
         if (leg.range) perSide[side] = { strike: leg.strike, lines: Object.fromEntries(leg.range.lines), ...leg.range.info };
       }
-      return { range: { ...window, CE: perSide.CE, PE: perSide.PE }, charts };
+      return { range: this.rules.noRange ? null : { ...window, CE: perSide.CE, PE: perSide.PE }, charts };
     }
     const p = this.indexRange;
+    const chart = indexChart({
+      title: this.rules.noRange ? `NIFTY ${tf}-min` : `NIFTY ${tf}-min · range ${w.from}-${w.to}`,
+      subtitle: `${this.rules.noRange ? "candles" : "range lines"} of the NIFTY index; entries and exits are the traded options`,
+      tf,
+      rows: aggregateBars(this.index, tf),
+      levels: p ? lv(p) : [],
+      markers: indexMarkers(this.trades),
+    });
+    this.decorate(chart);
     return {
-      range: { ...window, NIFTY: p && { lines: Object.fromEntries(p.lines), ...p.info } },
-      charts: [
-        indexChart({
-          title: `NIFTY ${tf}-min · range ${w.from}-${w.to}`,
-          subtitle: "range lines of the NIFTY index; entries and exits are the traded options",
-          tf,
-          rows: aggregateBars(this.index, tf),
-          levels: p ? lv(p) : [],
-          markers: indexMarkers(this.trades),
-        }),
-        ...optionTradeCharts(this.data, this.trades, tf),
-      ],
+      range: this.rules.noRange ? null : { ...window, NIFTY: p && { lines: Object.fromEntries(p.lines), ...p.info } },
+      charts: [chart, ...optionTradeCharts(this.data, this.trades, tf)],
     };
   }
 }
@@ -429,6 +757,7 @@ export async function runRangeTracingBacktest(input) {
       d.candleEntries = d.trades.filter((t) => t.entryType === "CANDLE").length;
       d.tradeStops = d.trades.filter((t) => t.exitType === "TRADE_SL").length;
       d.trailExits = d.trades.filter((t) => t.exitType === "TRAIL").length;
+      d.colourExits = d.trades.filter((t) => t.exitType === "COLOUR").length;
     }
     const lines = [...analysis];
     if (ok.length) {
@@ -441,6 +770,7 @@ export async function runRangeTracingBacktest(input) {
       lines.push(`Exits: ${by("TARGET").length} target (net ${net(by("TARGET"))}), ${by("SL").length} range stop (net ${net(by("SL"))})` +
         `${rules.tradeSl ? `, ${by("TRADE_SL").length} trade SL (net ${net(by("TRADE_SL"))})` : ""}` +
         `${rules.trail.mode !== "off" ? `, ${by("TRAIL").length} trailing (net ${net(by("TRAIL"))})` : ""}` +
+        `${rules.colourExit !== null ? `, ${by("COLOUR").length} colour change (net ${net(by("COLOUR"))})` : ""}` +
         `, ${by("FORCE").length} time / day limit (net ${net(by("FORCE"))}).`);
     }
     return {
@@ -452,32 +782,45 @@ export async function runRangeTracingBacktest(input) {
         lotSize: LOTSIZE,
         mode: rules.mode,
         tradeType: rules.sell ? "sell" : "buy",
-        description: rules.mode === "index"
+        description: rules.noRange
+          ? `${rules.heikin ? "Heikin Ashi" : "normal"} candle colour${rules.mode === "index" ? " of the NIFTY index" : " of each option's chart"}, no range line; ${rules.sell ? "selling" : "buying"}`
+          : rules.mode === "index"
           ? (rules.sell
             ? "range of the NIFTY index chart: a break above sells a PE, a break below sells a CE (the strike is chosen at the entry)"
             : "range of the NIFTY index chart: a break above buys a CE, a break below buys a PE (the strike is chosen at the entry)")
           : (rules.sell
             ? "each option on its own chart with its own range, selling only: a break below the range sells the option"
             : "each option on its own chart with its own range, buying only"),
-        range: `${rg.kind === "candle" ? `candle ${rg.from} (${toMin(rg.to) - toMin(rg.from)}-min)` : `time ${rg.from} - ${rg.to}`}: ${BASIS_TEXT[rg.basis]}; no entry before ${rg.to}`,
+        candleType: rules.heikin ? "Heikin Ashi (fills at real prices)" : "normal",
+        range: rules.noRange ? "no range line" : `${rules.rangeHeikin ? "Heikin Ashi " : ""}${rg.kind === "candle" ? `candle ${rg.from} (${toMin(rg.to) - toMin(rg.from)}-min)` : `time ${rg.from} - ${rg.to}`}: ${BASIS_TEXT[rg.basis]}; no entry before ${rg.to}`,
         baseLot: rules.startLot,
         maxLot: rules.maxLot,
         lotStepEverySl: rules.lotIncrease === null ? "off" : `+${rules.lotIncrease} lot after every ${rules.lotEvery} ${rules.lotIncreaseOn === "sl" ? "stop loss(es)" : "target(s)"} in a row`,
         candleMinutes: rules.timeframe,
         strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY ${rules.mode === "index" ? "at the entry" : SELECT_BAR}` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
         strikeChange: rules.mode === "index" ? "not used (strike chosen at entry)" : rules.roll ? `${rules.roll.lower} - ${rules.roll.upper}` : "off",
-        entry: [rules.closeEntry ? "candle close beyond the line" : null, rules.buffer === null ? null : `tick ${rules.buffer} points beyond the line`].filter(Boolean).join(" or "),
-        stopLoss: `${rules.slType === "both" ? "candle close and tick" : rules.slType === "close" ? "candle close" : "tick"} on ${rules.slLine === "opposite" ? "the other line of the range" : "the broken line"} (tick buffer ${rules.slBuffer})`,
+        entry: [rules.closeEntry ? (rules.noRange ? `${rules.confirmCandles === 2 ? "2 candles in a row" : "a candle"} of the trade's colour` : `${rules.confirmCandles === 2 ? "2 candle closes in a row" : "candle close"} beyond the line`) : null, rules.buffer === null ? null : `tick ${rules.buffer} points beyond the line`].filter(Boolean).join(" or "),
+        stopLoss: rules.candleTrail ? `${rules.candleTrail.back === 2 ? "the candle before the previous one" : "previous candle"} low / high${rules.candleTrail.buffer ? ` with a ${rules.candleTrail.buffer} point buffer` : ""}, never backwards` : rules.noRange ? "the signal candle's low / high" : `${rules.slType === "both" ? "candle close and tick" : rules.slType === "close" ? "candle close" : "tick"} on ${rules.slLine === "opposite" ? "the other line of the range" : "the broken line"} (tick buffer ${rules.slBuffer})`,
         tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : "₹"} from the entry` : false,
         sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "₹"} per trade`,
         allowReentry: rules.allowReentry,
         rearm: rules.allowReentry ? rules.rearm : "not used (no re-entry after a target)",
         maxTrades: rules.maxTrades === null ? false : rules.maxTrades,
         trail: rules.trail.mode === "off" ? false : rules.trail.mode === "heikin" ? `Heikin Ashi ${rules.trail.haTf}-min` : `${rules.trail.mode}: start ${rules.trail.start}, step ${rules.trail.step}`,
-        confirm: rules.confirm ? (rules.confirm.type === "ema" ? `EMA ${rules.confirm.period}` : "VWAP") : false,
+        confirm: [
+          rules.confirm ? (rules.confirm.type === "ema" ? `EMA ${rules.confirm.period}` : "VWAP") : null,
+          rules.supertrend ? `Supertrend (${rules.supertrend.period}, ${rules.supertrend.factor})` : null,
+          rules.rsi ? `RSI ${rules.rsi.length} (level ${rules.rsi.level})` : null,
+          rules.hull ? `Hull MA ${rules.hull.length}` : null,
+          rules.emas ? `EMA ${rules.emas.lengths.join(" / ")}${rules.emas.crossover ? " crossover" : ""}` : null,
+        ].filter(Boolean).join(" + ") || false,
+        rearmMode: rules.rearmMode === "colour" ? "opposite candle, then the entry condition again" : "retest of the line",
+        colourExit: rules.colourExit === null ? false : `${rules.colourExit} opposite candle(s) in a row`,
+        maxPerSide: rules.maxPerSide === null ? false : rules.maxPerSide,
+        onePosition: rules.onePosition,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
-        tradeWindow: [TRADE_START, TRADE_END],
+        tradeWindow: [rules.tradeStart, rules.squareOff],
         noEntry: rules.noEntry.length ? rules.noEntry.map((r) => `${r.from}-${r.to}`).join(", ") : false,
         skipWeekdays: Array.isArray(input.options?.skipWeekdays) ? input.options.skipWeekdays : [],
       },
