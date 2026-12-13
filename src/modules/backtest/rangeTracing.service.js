@@ -38,7 +38,7 @@
 
 import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE, TRADE_END } from "./backtest.service.js";
 import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
-import { buildSeries, haRangeBars } from "./rangeSeries.js";
+import { buildSeries, haRangeBars, indicatorSettings, indicatorsAgree, indicatorLines } from "./rangeSeries.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
@@ -223,23 +223,7 @@ export function rangeRules(raw = {}) {
   if (!isTime(squareOff) || squareOff > TRADE_END) errors.push(`options.squareOff must be a time up to ${TRADE_END} (HH:MM)`);
   if (isTime(tradeStart) && isTime(squareOff) && tradeStart >= squareOff) errors.push("options.tradeStart must be before options.squareOff");
 
-  const st = block("supertrend");
-  const supertrend = st ? { period: whole(st.period, "options.supertrend.period", 1, 100), factor: Number(st.factor) } : null;
-  if (supertrend && !(supertrend.factor > 0 && supertrend.factor <= 20)) errors.push("options.supertrend.factor must be a number above 0 and up to 20");
-  const rs = block("rsi");
-  const rsi = rs ? { length: whole(rs.length, "options.rsi.length", 2, 200), level: Number(rs.level) } : null;
-  if (rsi && !(rsi.level > 0 && rsi.level < 100)) errors.push("options.rsi.level must be between 0 and 100");
-  const hu = block("hull");
-  const hull = hu ? { length: whole(hu.length, "options.hull.length", 2, 500) } : null;
-  const em = block("emas");
-  let emas = null;
-  if (em) {
-    const list = Array.isArray(em.lengths) ? [...new Set(em.lengths.map(Number))].sort((a, b) => a - b) : [];
-    if (!list.length || list.length > 5 || list.some((n) => !Number.isInteger(n) || n < 1 || n > 500)) errors.push("options.emas.lengths must be 1 to 5 different lengths from 1 to 500");
-    if (typeof em.crossover !== "boolean") errors.push("options.emas.crossover must be true or false");
-    else if (em.crossover && list.length < 2) errors.push("options.emas.crossover needs at least two lengths");
-    emas = { lengths: list, crossover: em.crossover === true };
-  }
+  const { supertrend, rsi, hull, emas } = indicatorSettings(merged, errors);
 
   let candleTrail = null;
   if (candleTrailOn) {
@@ -337,19 +321,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     const { supertrend, rsi, hull, emas } = this.rules;
     if (!supertrend && !rsi && !hull && !emas) return true;
     const { rows } = this.seriesFor(leg.name, leg.strike);
-    const row = rows[this.lastIndex(rows)];
-    if (!row) return false;
-    const up = leg.dir > 0;
-    const beyond = (v) => v !== null && v !== undefined && (up ? row.c > v : row.c < v);
-    if (supertrend && !(row.st && row.st.dir === (up ? -1 : 1))) return false;
-    if (rsi && !(row.rsi !== null && (up ? row.rsi > rsi.level : row.rsi < rsi.level))) return false;
-    if (hull && !beyond(row.hull)) return false;
-    if (emas) {
-      const v = emas.lengths.map((n) => row.ema[n]);
-      if (emas.crossover) return v.every((x, i) => i === 0 || (up ? v[i - 1] > x : v[i - 1] < x));
-      return v.every(beyond);
-    }
-    return true;
+    return indicatorsAgree(rows[this.lastIndex(rows)], leg.dir > 0, this.rules);
   }
 
   confirmed(leg) {
@@ -682,11 +654,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
       chart.candles = chart.candles.map((x, i) => (rows[i] ? { time: x.time, end: x.end, open: round(rows[i].o, 2), high: round(rows[i].h, 2), low: round(rows[i].l, 2), close: round(rows[i].c, 2) } : x));
       chart.title = `${chart.title} · Heikin Ashi`;
     }
-    const line = (name, color, pick) => ({ name, color, values: rows.map((row) => { const v = row ? pick(row) : null; return v === null || v === undefined ? null : round(v, 2); }) });
-    const lines = [...(chart.lines || [])];
-    if (r.supertrend) lines.push(line(`Supertrend (${r.supertrend.period}, ${r.supertrend.factor})`, "#2f9e44", (row) => row.st?.value ?? null));
-    if (r.hull) lines.push(line(`Hull MA ${r.hull.length}`, "#1c7ed6", (row) => row.hull));
-    (r.emas?.lengths || []).forEach((n, i) => lines.push(line(`EMA ${n}`, ["#212529", "#f08c00", "#ae3ec9", "#0c8599", "#e8590c"][i], (row) => row.ema[n])));
+    const lines = [...(chart.lines || []), ...indicatorLines(rows, r)];
     if (stops) lines.push({ name: "Stop", color: "#7048e8", values: chart.candles.map((x) => stops.get(x.time) ?? null) });
     chart.lines = lines;
   }

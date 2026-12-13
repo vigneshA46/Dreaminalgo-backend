@@ -102,3 +102,70 @@ export function haRangeBars(prevBars, todayBars, { kind, from, to, tf }) {
   });
   return out;
 }
+
+// ---------- indicator confirmation (shared by the range and the Heikin Ashi strategies) ----------
+
+export const INDICATOR_DEFAULTS = {
+  supertrend: { enabled: false, period: 10, factor: 1.5 },
+  rsi: { enabled: false, length: 14, level: 50 },
+  hull: { enabled: false, length: 20 },
+  emas: { enabled: false, lengths: [9, 21], crossover: false },
+};
+
+/** checked indicator settings from the options (defaults already filled in); problems are added to errors */
+export function indicatorSettings(merged, errors) {
+  const whole = (v, label, min, max) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < min || n > max) errors.push(`${label} must be a whole number from ${min} to ${max}`);
+    return n;
+  };
+  const block = (k) => {
+    const v = merged[k] && typeof merged[k] === "object" ? merged[k] : {};
+    if (typeof v.enabled !== "boolean") errors.push(`options.${k}.enabled must be true or false`);
+    return v.enabled === true ? v : null;
+  };
+  const st = block("supertrend");
+  const supertrend = st ? { period: whole(st.period, "options.supertrend.period", 1, 100), factor: Number(st.factor) } : null;
+  if (supertrend && !(supertrend.factor > 0 && supertrend.factor <= 20)) errors.push("options.supertrend.factor must be a number above 0 and up to 20");
+  const rs = block("rsi");
+  const rsi = rs ? { length: whole(rs.length, "options.rsi.length", 2, 200), level: Number(rs.level) } : null;
+  if (rsi && !(rsi.level > 0 && rsi.level < 100)) errors.push("options.rsi.level must be between 0 and 100");
+  const hu = block("hull");
+  const hull = hu ? { length: whole(hu.length, "options.hull.length", 2, 500) } : null;
+  const em = block("emas");
+  let emas = null;
+  if (em) {
+    const list = Array.isArray(em.lengths) ? [...new Set(em.lengths.map(Number))].sort((a, b) => a - b) : [];
+    if (!list.length || list.length > 5 || list.some((n) => !Number.isInteger(n) || n < 1 || n > 500)) errors.push("options.emas.lengths must be 1 to 5 different lengths from 1 to 500");
+    if (typeof em.crossover !== "boolean") errors.push("options.emas.crossover must be true or false");
+    else if (em.crossover && list.length < 2) errors.push("options.emas.crossover needs at least two lengths");
+    emas = { lengths: list, crossover: em.crossover === true };
+  }
+  return { supertrend, rsi, hull, emas };
+}
+
+/** every enabled indicator agrees on this buildSeries row: up = the signal chart has to rise for the trade */
+export function indicatorsAgree(row, up, { supertrend, rsi, hull, emas }) {
+  if (!supertrend && !rsi && !hull && !emas) return true;
+  if (!row) return false;
+  const beyond = (v) => v !== null && v !== undefined && (up ? row.c > v : row.c < v);
+  if (supertrend && !(row.st && row.st.dir === (up ? -1 : 1))) return false;
+  if (rsi && !(row.rsi !== null && (up ? row.rsi > rsi.level : row.rsi < rsi.level))) return false;
+  if (hull && !beyond(row.hull)) return false;
+  if (emas) {
+    const v = emas.lengths.map((n) => row.ema[n]);
+    if (emas.crossover) return v.every((x, i) => i === 0 || (up ? v[i - 1] > x : v[i - 1] < x));
+    return v.every(beyond);
+  }
+  return true;
+}
+
+/** chart lines of the enabled indicators; rows are aligned with the chart's candles (undefined where there is none) */
+export function indicatorLines(rows, { supertrend, rsi, hull, emas }) { // eslint-disable-line no-unused-vars
+  const line = (name, color, pick) => ({ name, color, values: rows.map((row) => { const v = row ? pick(row) : null; return v === null || v === undefined ? null : Math.round(v * 100) / 100; }) });
+  const lines = [];
+  if (supertrend) lines.push(line(`Supertrend (${supertrend.period}, ${supertrend.factor})`, "#2f9e44", (row) => row.st?.value ?? null));
+  if (hull) lines.push(line(`Hull MA ${hull.length}`, "#1c7ed6", (row) => row.hull));
+  (emas?.lengths || []).forEach((n, i) => lines.push(line(`EMA ${n}`, ["#212529", "#f08c00", "#ae3ec9", "#0c8599", "#e8590c"][i], (row) => row.ema[n])));
+  return lines;
+}
