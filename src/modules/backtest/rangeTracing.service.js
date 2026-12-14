@@ -38,7 +38,7 @@
 
 import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE, TRADE_END } from "./backtest.service.js";
 import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
-import { buildSeries, haRangeBars, indicatorSettings, indicatorsAgree, indicatorLines } from "./rangeSeries.js";
+import { buildSeries, rangeSelection, buildRange, rangeLevels, indicatorSettings, indicatorsAgree, indicatorLines } from "./rangeSeries.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
@@ -47,10 +47,6 @@ import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
 // CONFIG
 // =========================
 
-const TRACK_TF = [1, 3, 5, 15, 30, 60];
-const BASES = ["highlow", "openclose", "close", "open", "high", "low"];
-const RANGE_MIN_START = "09:15";
-const RANGE_MAX_END = "15:00";
 const SELECT_BAR = "09:16";
 
 export const RANGE_DEFAULTS = {
@@ -139,29 +135,8 @@ export function rangeRules(raw = {}) {
     errors.push(...(Array.isArray(e.details) ? e.details : [e.message]));
   }
 
-  // the range
-  const tr = merged.tracking;
-  const kind = String(tr.kind).toLowerCase();
-  let from = null;
-  let to = null;
-  if (!["candle", "time"].includes(kind)) errors.push("options.tracking.kind must be candle or time");
-  else if (kind === "candle") {
-    const tf = Number(tr.tf);
-    if (!isTime(tr.start)) errors.push("options.tracking.start must be a time HH:MM");
-    else if (!TRACK_TF.includes(tf)) errors.push(`options.tracking.tf must be ${TRACK_TF.join(", ")} (minutes)`);
-    else {
-      from = tr.start;
-      to = toHHMM(toMin(tr.start) + tf);
-    }
-  } else if (!isTime(tr.from) || !isTime(tr.to)) errors.push("options.tracking.from and options.tracking.to must be times HH:MM");
-  else if (tr.from >= tr.to) errors.push("options.tracking.from must be before options.tracking.to");
-  else {
-    from = tr.from;
-    to = tr.to;
-  }
-  if (from !== null && (from < RANGE_MIN_START || to > RANGE_MAX_END)) errors.push(`the range must lie between ${RANGE_MIN_START} and ${RANGE_MAX_END}`);
-  const basis = String(merged.basis).toLowerCase();
-  if (!BASES.includes(basis)) errors.push(`options.basis must be ${BASES.join(", ")}`);
+  const range = rangeSelection(merged, errors);
+  const { basis, single } = range;
 
   // entry kinds
   const closeEntry = merged.closeEntry;
@@ -238,12 +213,11 @@ export function rangeRules(raw = {}) {
 
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
   const heikin = candleType === "heikin";
-  const single = ["close", "open", "high", "low"].includes(basis);
   return {
     ...pivot, buffer: noRange ? null : buffer, candleEntry: closeEntry, closeEntry, sideTarget: pivot.sideTarget,
     heikin, rangeHeikin: heikin && rangeCandle === "heikin", noRange, confirmCandles, rearmMode, maxPerSide,
     onePosition: merged.onePosition, colourExit, tradeStart, squareOff, supertrend, rsi, hull, emas, candleTrail,
-    range: { kind, from, to, basis, single },
+    range,
     slLine: single ? "entry" : slLine, lotIncreaseOn,
     allowReentry: merged.allowReentry, maxTrades,
     sell: tradeType === "sell",
@@ -348,36 +322,8 @@ class RangeTracingDaySim extends PivotBasedDaySim {
 
   /** range of a chart from its 1-min bars (object hh:mm -> [o, h, l, c, v]) over [from, to); null when the window has no bars */
   makeRange(bars, prevBars = []) {
-    const { from, to, basis, single, kind } = this.rules.range;
     if (this.rules.noRange) return { lines: [], single: true, readyAt: "09:15", from: "09:15", to: "09:15", info: {} };
-    let rows = [];
-    if (this.rules.rangeHeikin) {
-      const tf = kind === "candle" ? toMin(to) - toMin(from) : this.rules.timeframe;
-      rows = haRangeBars(prevBars, bars, { kind, from, to, tf });
-    } else {
-      for (const hhmm of minutesBetween(from, "15:29")) {
-        if (hhmm >= to) break;
-        const b = bars?.[hhmm];
-        if (b) rows.push(b);
-      }
-    }
-    if (!rows.length) return null;
-    const open = rows[0][0];
-    const close = rows[rows.length - 1][3];
-    const high = Math.max(...rows.map((b) => b[1]));
-    const low = Math.min(...rows.map((b) => b[2]));
-    let lines;
-    if (single) {
-      const v = { close, open, high, low }[basis];
-      lines = [["Line", round(v, 2)]];
-    } else if (basis === "openclose") {
-      lines = [["Range high", round(Math.max(open, close), 2)], ["Range low", round(Math.min(open, close), 2)]];
-    } else {
-      lines = [["Range high", round(high, 2)], ["Range low", round(low, 2)]];
-    }
-    const upper = lines[0];
-    const lower = lines[lines.length - 1];
-    return { lines, upper, lower, single, readyAt: to, from, to, info: { open: round(open, 2), high: round(high, 2), low: round(low, 2), close: round(close, 2), bars: rows.length } };
+    return buildRange(bars, prevBars, this.rules.range, this.rules.rangeHeikin, this.rules.timeframe);
   }
 
   entryLine(leg) {
@@ -661,8 +607,6 @@ class RangeTracingDaySim extends PivotBasedDaySim {
 
   dayExtras() {
     const tf = this.rules.timeframe;
-    const color = (name) => (name === "Range low" ? "#e03131" : name === "Range high" ? "#2f9e44" : "#1c7ed6");
-    const lv = (range) => range.lines.map(([name, value]) => ({ name: `${name} ${value}`, value, color: color(name), dash: "4 4" }));
     const w = this.rules.range;
     const window = { from: w.from, to: w.to, basis: w.basis };
     if (!this.isIndex) {
@@ -672,7 +616,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
         this.decorate(c, side, Number(strike));
         const range = this.ranges.get(c.id.replace(/^opt-/, ""));
         if (range && range.lines.length) {
-          c.levels = lv(range);
+          c.levels = rangeLevels(range);
           c.subtitle = `traded option · range ${w.from}-${w.to}`;
         }
       }
@@ -689,7 +633,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
       subtitle: `${this.rules.noRange ? "candles" : "range lines"} of the NIFTY index; entries and exits are the traded options`,
       tf,
       rows: aggregateBars(this.index, tf),
-      levels: p ? lv(p) : [],
+      levels: p ? rangeLevels(p) : [],
       markers: indexMarkers(this.trades),
     });
     this.decorate(chart);
