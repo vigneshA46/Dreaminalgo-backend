@@ -63,7 +63,7 @@ export const BACKTEST_STRATEGIES = {
       "Index mode: a break above the NIFTY range buys a CE, below buys a PE (strike chosen at entry). Candle-close and / or tick-with-buffer entry, close / tick SL, " +
       "re-arm, lots with +N after M stops (or targets), per-trade SL and target (fixed or recover loss), trailing (points / money / Heikin Ashi), EMA / VWAP confirmation, " +
       "no-entry time ranges, no-trade weekdays, day MTM target / SL. Also: normal or Heikin Ashi candles (or no range, colour entry only), 1 or 2 candle confirmation, Supertrend / RSI / Hull MA / EMA confirmation, " +
-      "previous-candle trailing with a buffer, colour change exit, per-side trade limit and trade start / square-off time.",
+      "previous-candle trailing with a buffer, colour change exit (or as the Heikin Ashi stop loss), per-side trade limit and trade start / square-off time.",
     run: runRangeTracingBacktest,
   },
   pivot_option_buying_cum: {
