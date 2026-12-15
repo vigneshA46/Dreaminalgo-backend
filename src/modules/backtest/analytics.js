@@ -420,7 +420,7 @@ const capitalNeeded = (days) => {
   for (const d of days) {
     const ev = [];
     for (const t of d.trades || []) {
-      const e = toMin(t.entryTime);
+      const e = t.entryDate && t.entryDate !== d.date ? 0 : toMin(t.entryTime); // held from an earlier day: open from the start
       const x = toMin(t.exitTime);
       const qty = Number(t.quantity) || 65 * (Number(t.lot) || 1);
       const v = Number(t.entryPrice) * qty;

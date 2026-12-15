@@ -8,6 +8,7 @@ import { runPivotOptionBuyingCumRangeBacktest } from "./pivotCumulative.service.
 import { runRangeTracingBacktest } from "./rangeTracing.service.js";
 import { runSupertrendStrategyBacktest } from "./supertrendStrategy.service.js";
 import { runHeikinAshiBacktest } from "./heikinAshi.service.js";
+import { runMultiIndicatorHoldingBacktest } from "./multiIndicatorHolding.service.js";
 import { runReversalLevelsBacktest } from "./reversalStrategy.service.js";
 import { runNiftyOptionPivotBufferBacktest } from "./pivotBuffer.service.js";
 import { runNiftyOptionPivotFixedTargetBacktest } from "./pivotFixedTarget.service.js";
@@ -31,6 +32,13 @@ import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
+  multi_indicator_holding_strategy: {
+    title: "multi_indicator_holding_strategy",
+    description:
+      "Signals from the NIFTY chart, trades in options: an EMA 5 / 10 crossover, then the first candle close where EMA, MACD (12, 26, 9), Supertrend (10, 1.5) and RSI (50) all agree buys a CE (up) or a PE (down). " +
+      "Exit when any one indicator turns opposite. Held over days (closed on expiry at the latest) or intraday; lots alternate 2 / 4 on every entry; optional max trades per day and no-entry weekdays.",
+    run: runMultiIndicatorHoldingBacktest,
+  },
   nifty_heikin_ashi_option_buying: {
     title: "Heikin_ashi_strategy",
     description:

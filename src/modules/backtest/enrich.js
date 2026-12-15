@@ -49,7 +49,8 @@ export function enrichDay(out, options) {
     const marks = []; // for the day's running P&L
     for (const t of out.trades || []) {
       const bars = options[t.side]?.get(Number(t.strike));
-      const eMin = toMin(t.entryTime);
+      const carried = !!t.entryDate && !!out.date && t.entryDate !== out.date; // held from an earlier day
+      const eMin = carried ? OPEN : toMin(t.entryTime);
       const xMin = toMin(t.exitTime);
       const entry = Number(t.entryPrice);
       const exit = Number(t.exitPrice);
@@ -93,6 +94,8 @@ export function enrichDay(out, options) {
         const v = sg === 1 ? b[1] : b[2];
         if (pk === null || (sg === 1 ? v > pk : v < pk)) pk = v;
       }
+      marks.push({ bars, eMin, xMin, entry, qty, sg, pnl: Number(t.pnl) || 0 });
+      if (carried) continue; // best / worst / holding time would only cover today
       t.ex = {
         mae: r2(sg === 1 ? (lo - entry) * qty : (entry - hi) * qty),
         mfe: r2(sg === 1 ? (hi - entry) * qty : (entry - lo) * qty),
@@ -105,7 +108,6 @@ export function enrichDay(out, options) {
         d30: after(30),
         pk: pk === null ? null : r2(sg * (pk - exit) * qty),
       };
-      marks.push({ bars, eMin, xMin, entry, qty, sg, pnl: Number(t.pnl) || 0 });
     }
 
     // ----- the day: NIFTY and the running P&L -----
