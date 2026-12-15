@@ -22,6 +22,9 @@
  *     entry level: reached = the trade closes and that option is done for the day), and weekdays with no trading
  *   - optional day MTM target / day SL (combined CE + PE, in points or rupees), off by default; optional gap shift:
  *     every level moves by the option's gap (today's 09:15 open minus the previous close of the same strike)
+ *   - optional buffer exit (options.bufferExit): a tick that many points below the entry level closes the trade; the
+ *     re-arm rule after it is the usual one
+ *   - optional max trades per day (CE and PE together)
  *   - everything closed at 15:14
  */
 
@@ -117,11 +120,26 @@ export function levelRules(raw = {}) {
     if (targetIdx < 0) errors.push(`options.targetLevel must be off or one of ${LEVEL_NAMES.join(", ")}`);
     else if (levelIdx >= 0 && targetIdx <= levelIdx) errors.push("options.targetLevel must be a level above the entry level");
   }
+  // buffer exit: a tick this many points below the entry level closes the trade
+  const be = o.bufferExit === undefined ? { enabled: false } : o.bufferExit;
+  let bufferExit = null;
+  if (!be || typeof be !== "object" || typeof be.enabled !== "boolean") errors.push("options.bufferExit.enabled must be true or false");
+  else if (be.enabled) {
+    bufferExit = Number(be.value);
+    if (!Number.isFinite(bufferExit) || bufferExit <= 0) errors.push("options.bufferExit.value must be above 0 points");
+  }
+  const mt = o.maxTrades === undefined ? { enabled: false } : o.maxTrades;
+  let maxTrades = null; // trades per day, CE and PE together
+  if (!mt || typeof mt !== "object" || typeof mt.enabled !== "boolean") errors.push("options.maxTrades.enabled must be true or false");
+  else if (mt.enabled) {
+    maxTrades = Number(mt.value);
+    if (!Number.isInteger(maxTrades) || maxTrades < 1 || maxTrades > 100) errors.push("options.maxTrades.value must be a whole number from 1 to 100");
+  }
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
   return {
     ...day, entryTf, exitTf, stPeriod, stFactor, strikeMode, strikeOffset, ltpMode, ltpValue,
     levelIdx, levelName: LEVEL_NAMES[levelIdx], retest, candleEntry, tickEntry,
-    targetIdx, targetName: targetIdx >= 0 ? LEVEL_NAMES[targetIdx] : null,
+    maxTrades, bufferExit, targetIdx, targetName: targetIdx >= 0 ? LEVEL_NAMES[targetIdx] : null,
   };
 }
 
@@ -250,6 +268,7 @@ class LevelBreakoutDaySim {
         levels: [
           { name: `${L.entryName.toLowerCase()} ${L.entryPrice}`, value: L.entryPrice, color: "#1c7ed6" },
           ...(tickEntry ? [{ name: `trigger ${L.trigger}`, value: L.trigger, color: "#1c7ed6", dash: "2 3" }] : []),
+          ...(this.rules.bufferExit !== null ? [{ name: `buffer exit ${this.bufferLevel(leg)}`, value: this.bufferLevel(leg), color: "#e03131", dash: "2 3" }] : []),
           ...(L.targetName ? [{ name: `target ${L.targetName} ${L.targetPrice}`, value: L.targetPrice, color: "#2f9e44" }] : []),
           ...refs.map((n) => ({ name: `T${n} ${L.buyTargets[n - 1]}`, value: L.buyTargets[n - 1], color: "#868e96", dash: "4 4" })),
         ],
@@ -342,9 +361,25 @@ class LevelBreakoutDaySim {
     }
   }
 
+  /** the price of the buffer exit (entry level - buffer), null when it is off */
+  bufferLevel(leg) {
+    return this.rules.bufferExit === null ? null : round(leg.levels.entryPrice - this.rules.bufferExit, 2);
+  }
+
   // ---------- orders ----------
 
   enter(leg, price, how, why) {
+    const max = this.rules.maxTrades;
+    if (max !== null && this.trades.length + Object.values(this.legs).filter((l) => l.position).length >= max) {
+      if (!this.maxLogged) this.log("SKIP", `${leg.name} entry skipped: the day's ${max} trade(s) are used up`, { side: leg.name });
+      this.maxLogged = true;
+      return;
+    }
+    const floor = this.bufferLevel(leg);
+    if (floor !== null && price <= floor + 1e-9) {
+      this.log("SKIP", `${leg.name} entry skipped: ${price.toFixed(2)} is already at or below the buffer exit ${floor}`, { side: leg.name });
+      return;
+    }
     leg.position = true;
     leg.entryPrice = price;
     leg.entryTime = this.now;
@@ -500,6 +535,11 @@ class LevelBreakoutDaySim {
       }
     }
     this.onTicks(leg, ltp);
+    // buffer exit: the price fell this far below the entry level
+    const floor = this.bufferLevel(leg);
+    if (leg.position && floor !== null && ltp <= floor + 1e-9) {
+      this.exit(leg, ltp, `buffer exit: tick ${ltp.toFixed(2)} <= ${L.entryName} ${P} - ${this.rules.bufferExit} = ${floor}`, "BUFFER");
+    }
     // target level: the trade closes there and this option is done for the day
     if (leg.position && L.targetPrice !== null && ltp >= L.targetPrice - 1e-9) {
       this.squareOffLeg(leg, ltp, `target ${L.targetName} ${L.targetPrice} reached (tick ${ltp.toFixed(2)}), no more trades in ${leg.name} today`, "TARGET");
@@ -515,7 +555,8 @@ class LevelBreakoutDaySim {
   // ---------- tick path ----------
 
   levelCandidates(leg) {
-    if (leg.position) return [...leg.levels.buyTargets, ...limitLevels(this.rules, this.legs, leg)];
+    const floor = this.bufferLevel(leg);
+    if (leg.position) return [...(floor === null ? [] : [floor]), ...leg.levels.buyTargets, ...limitLevels(this.rules, this.legs, leg)];
     const out = [];
     if (this.rules.tickEntry) out.push(leg.levels.trigger);
     if (leg.retest) out.push(leg.levels.entryPrice); // the retest fills at the level itself
@@ -606,6 +647,7 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         d[side.toLowerCase()].trails = d.trades.filter((t) => t.side === side && t.exitType === "SUPERTREND").length;
       }
       d.trails = d.ce.trails + d.pe.trails;
+      d.bufferExits = d.trades.filter((t) => t.exitType === "BUFFER").length;
       if (input.slim) delete d.supertrend; // range runs: the day dropdowns do not show the candle table
     }
 
@@ -644,6 +686,7 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         }
         analysis.push(`${trades.length} trades: ${st.length} closed when the Supertrend (${rules.stPeriod}, ${rules.stFactor}) turned sell (net ${net(st)}), ` +
           `${rules.targetName ? `${tg.length} hit the ${rules.targetName} target (net ${net(tg)}; each ended trading in that option for the day), ` : ""}${fo.length} squared off at 15:14 (net ${net(fo)}). ${reached} reached at least T1 (best run: T${best}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+        if (rules.bufferExit !== null) analysis.push(`${dl("BUFFER").length} trades closed by the ${rules.bufferExit}-point buffer exit below ${rules.levelName.toLowerCase()} (net ${net(dl("BUFFER"))}).`);
         const kinds = ["CANDLE", "TICK", "RETEST"].map((k) => [k, trades.filter((t) => t.entryType === k)]).filter(([, a]) => a.length);
         if (rules.tickEntry || rules.retest) analysis.push(`Entries: ${kinds.map(([k, a]) => `${a.length} ${k.toLowerCase()} (net ${net(a)})`).join(", ")}.`);
         const sell = trades.filter((t) => t.supertrendAtEntry?.trend === "sell").length;
@@ -668,6 +711,8 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         supertrend: `(${rules.stPeriod}, ${rules.stFactor})`,
         entryLevel: rules.levelName,
         targetLevel: rules.targetName || "off",
+        maxTrades: rules.maxTrades === null ? "no limit" : rules.maxTrades,
+        bufferExit: rules.bufferExit === null ? "off" : `${rules.bufferExit} points below the entry level`,
         candleEntry: rules.candleEntry,
         tickEntry: rules.tickEntry,
         retest: rules.retest,
@@ -675,7 +720,7 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         rangePct: RANGE_PCT * 100,
         targets: TARGET_COUNT,
         candleMinutes: rules.exitTf,
-        exit: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) on the option's ${rules.exitTf}-min chart turning sell (read on the candle close), warmed up on the previous trading day; no point stop${rules.targetName ? `; target ${rules.targetName} (the option is not traded again that day)` : ", no target exit"}${rules.dayTarget !== null || rules.daySl !== null ? "; day limits as set" : ""}`,
+        exit: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) on the option's ${rules.exitTf}-min chart turning sell (read on the candle close), warmed up on the previous trading day; ${rules.bufferExit === null ? "no point stop" : `buffer exit on a tick ${rules.bufferExit} points below the entry level`}${rules.targetName ? `; target ${rules.targetName} (the option is not traded again that day)` : ", no target exit"}${rules.dayTarget !== null || rules.daySl !== null ? "; day limits as set" : ""}`,
         rearm: `${rules.entryTf}-min close below ${rules.levelName.toLowerCase()} after an exit`,
         ...limitParams(rules),
         tradeEnd: TRADE_END,

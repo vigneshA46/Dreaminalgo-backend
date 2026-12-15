@@ -18,7 +18,8 @@
  *                     it, or its own low went below it); filled at the first tick after the close
  *     never on the candle close of an exit
  *   - exits: the Supertrend turning bearish (or already bearish) on a 5-min close, filled at the first tick after the
- *     close; square off 15:14. No stop loss. Optional target level (one of the fib levels above the entry level): a tick
+ *     close; square off 15:14. No stop loss unless the buffer exit is on (options.bufferExit: a tick that many points
+ *     below the entry level closes the trade). Optional max trades per day, CE and PE together. Optional target level (one of the fib levels above the entry level): a tick
  *     at or above it closes the trade and that option is not traded again that day.
  *   - entry kinds: candle close and tick (level + 8) can each be switched off (not both); the tick entry is not used with
  *     the retest. Optional weekday filter (options.skipWeekdays): no trades on those weekdays.
@@ -140,11 +141,26 @@ export function sdFibRules(raw = {}) {
     if (targetIdx < 0) errors.push(`options.targetLevel must be off or one of ${FIB_LEVELS.map((l) => l[0]).join(", ")}`);
     else if (levelIdx >= 0 && targetIdx <= levelIdx) errors.push("options.targetLevel must be a level above the entry level");
   }
+  // buffer exit: a tick this many points below the entry level closes the trade
+  const be = o.bufferExit === undefined ? { enabled: false } : o.bufferExit;
+  let bufferExit = null;
+  if (!be || typeof be !== "object" || typeof be.enabled !== "boolean") errors.push("options.bufferExit.enabled must be true or false");
+  else if (be.enabled) {
+    bufferExit = Number(be.value);
+    if (!Number.isFinite(bufferExit) || bufferExit <= 0) errors.push("options.bufferExit.value must be above 0 points");
+  }
+  const mt = o.maxTrades === undefined ? { enabled: false } : o.maxTrades;
+  let maxTrades = null; // trades per day, CE and PE together
+  if (!mt || typeof mt !== "object" || typeof mt.enabled !== "boolean") errors.push("options.maxTrades.enabled must be true or false");
+  else if (mt.enabled) {
+    maxTrades = Number(mt.value);
+    if (!Number.isInteger(maxTrades) || maxTrades < 1 || maxTrades > 100) errors.push("options.maxTrades.value must be a whole number from 1 to 100");
+  }
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
   return {
     ...day, entryTf, exitTf, stPeriod, stFactor, strikeMode, strikeOffset, ltpMode, ltpValue,
     levelIdx, levelName: FIB_LEVELS[levelIdx][0], retest, candleEntry, tickEntry,
-    targetIdx, targetName: targetIdx >= 0 ? FIB_LEVELS[targetIdx][0] : null,
+    maxTrades, bufferExit, targetIdx, targetName: targetIdx >= 0 ? FIB_LEVELS[targetIdx][0] : null,
   };
 }
 
@@ -290,6 +306,7 @@ class SdFibDaySim {
         levels: [
           { name: `${L.entryName} ${L.entryPrice}`, value: L.entryPrice, color: "#1c7ed6" },
           ...(tickEntry ? [{ name: `trigger ${L.trigger}`, value: L.trigger, color: "#1c7ed6", dash: "2 3" }] : []),
+          ...(this.rules.bufferExit !== null ? [{ name: `buffer exit ${this.bufferLevel(leg)}`, value: this.bufferLevel(leg), color: "#e03131", dash: "2 3" }] : []),
           ...(L.targetName ? [{ name: `target ${L.targetName} ${L.targetPrice}`, value: L.targetPrice, color: "#2f9e44" }] : []),
           { name: `TGT-1 ${L.rows[1].price}`, value: L.rows[1].price, color: "#868e96", dash: "4 4" },
           { name: `TGT-2 ${L.rows[2].price}`, value: L.rows[2].price, color: "#868e96", dash: "4 4" },
@@ -384,6 +401,11 @@ class SdFibDaySim {
     }
   }
 
+  /** the price of the buffer exit (entry level - buffer), null when it is off */
+  bufferLevel(leg) {
+    return this.rules.bufferExit === null ? null : round(leg.levels.entryPrice - this.rules.bufferExit, 2);
+  }
+
   // ---------- orders ----------
 
   stNow(leg) {
@@ -391,6 +413,17 @@ class SdFibDaySim {
   }
 
   enter(leg, price, how, why) {
+    const max = this.rules.maxTrades;
+    if (max !== null && this.trades.length + Object.values(this.legs).filter((l) => l.position).length >= max) {
+      if (!this.maxLogged) this.log("SKIP", `${leg.name} entry skipped: the day's ${max} trade(s) are used up`, { side: leg.name });
+      this.maxLogged = true;
+      return;
+    }
+    const floor = this.bufferLevel(leg);
+    if (floor !== null && price <= floor + 1e-9) {
+      this.log("SKIP", `${leg.name} entry skipped: ${price.toFixed(2)} is already at or below the buffer exit ${floor}`, { side: leg.name });
+      return;
+    }
     leg.position = true;
     leg.entryPrice = price;
     leg.entryTime = this.now;
@@ -540,6 +573,11 @@ class SdFibDaySim {
     if (this.rules.tickEntry && !exitedNow && !leg.position && leg.armed && leg.st.dir === -1 && leg.prevTick !== null && leg.prevTick < L.trigger && ltp >= L.trigger) {
       this.enter(leg, ltp, "TICK", `tick ${ltp.toFixed(2)} crossed up through ${L.entryName} ${P} + ${TICK_BUFFER} = ${L.trigger}`);
     }
+    // buffer exit: the price fell this far below the entry level
+    const floor = this.bufferLevel(leg);
+    if (leg.position && floor !== null && ltp <= floor + 1e-9) {
+      this.exit(leg, ltp, `buffer exit: tick ${ltp.toFixed(2)} <= ${L.entryName} ${P} - ${this.rules.bufferExit} = ${floor}`, "BUFFER");
+    }
     // target level: the trade closes there and this option is done for the day
     if (leg.position && L.targetPrice !== null && ltp >= L.targetPrice - 1e-9) {
       this.squareOffLeg(leg, ltp, `target ${L.targetName} ${L.targetPrice} reached (tick ${ltp.toFixed(2)}), no more trades in ${leg.name} today`, "TARGET");
@@ -551,7 +589,8 @@ class SdFibDaySim {
   // ---------- tick path ----------
 
   levelCandidates(leg) {
-    if (leg.position) return [...limitLevels(this.rules, this.legs, leg), ...(leg.levels.targetPrice !== null ? [leg.levels.targetPrice] : [])];
+    const floor = this.bufferLevel(leg);
+    if (leg.position) return [...(floor === null ? [] : [floor]), ...limitLevels(this.rules, this.legs, leg), ...(leg.levels.targetPrice !== null ? [leg.levels.targetPrice] : [])];
     const out = [];
     if (this.rules.tickEntry) out.push(leg.levels.trigger);
     if (leg.retest) out.push(leg.levels.entryPrice); // the retest fills at the level itself
@@ -655,6 +694,7 @@ export async function runNiftySdFibBuyAboveStBacktest(input) {
       d.tickEntries = d.trades.filter((t) => t.entryType === "TICK").length;
       d.candleEntries = d.trades.filter((t) => t.entryType === "CANDLE").length;
       d.retestEntries = d.trades.filter((t) => t.entryType === "RETEST").length;
+      d.bufferExits = d.trades.filter((t) => t.exitType === "BUFFER").length;
       if (input.slim) delete d.supertrend;
     }
     const sum = summarize(run.days, LOTS);
@@ -682,6 +722,7 @@ export async function runNiftySdFibBuyAboveStBacktest(input) {
           const dl = (k) => trades.filter((t) => t.exitType === k);
           analysis.push(`Day limits (${rules.limitUnit}): ${summary.dayLimits.target} day(s) ended on the day target (net ${net(dl("DAY_TARGET"))}), ${summary.dayLimits.loss} on the day SL (net ${net(dl("DAY_SL"))}).`);
         }
+        if (rules.bufferExit !== null) analysis.push(`${by("BUFFER").length} trades closed by the ${rules.bufferExit}-point buffer exit below ${rules.levelName} (net ${net(by("BUFFER"))}).`);
         if (rules.targetName) analysis.push(`${by("TARGET").length} trades hit the ${rules.targetName} target (net ${net(by("TARGET"))}); each ended trading in that option for the day.`);
         analysis.push(`${tick.length} tick entries (net ${net(tick)}), ${candle.length} candle-close entries (net ${net(candle)})${rules.retest ? ` and ${retest.length} retest entries (net ${net(retest)})` : ""}.`);
       }
@@ -702,6 +743,8 @@ export async function runNiftySdFibBuyAboveStBacktest(input) {
         entryLevel: rules.levelName,
         retest: rules.retest,
         targetLevel: rules.targetName || "off",
+        maxTrades: rules.maxTrades === null ? "no limit" : rules.maxTrades,
+        bufferExit: rules.bufferExit === null ? "off" : `${rules.bufferExit} points below the entry level`,
         candleEntry: rules.candleEntry,
         tickEntry: rules.tickEntry,
         skipWeekdays: Array.isArray(input.options?.skipWeekdays) ? input.options.skipWeekdays : [],
@@ -711,7 +754,7 @@ export async function runNiftySdFibBuyAboveStBacktest(input) {
         volatility: `average + 1 x sample stdev of LN(older / newer) over the last ${DAILY_CLOSES - 1} daily returns (${DAILY_CLOSES} completed daily closes before the day), x 100`,
         levels: `base = option 09:15 open; 1SD = base x option volatility (rounded up); level = base + factor x 1SD; the entry level is ${rules.levelName}${rules.tickEntry ? " (tick trigger = level + 8)" : ""}; the other levels are reference only`,
         entry: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) bullish and armed: ${rules.tickEntry ? `a tick crossing up through ${rules.levelName} + ${TICK_BUFFER}, or ` : ""}${rules.candleEntry ? `a ${rules.entryTf}-min close above ${rules.levelName} that came from below${rules.retest ? `, then the entry at the retest of ${rules.levelName}` : ""}` : "(candle-close entry off)"}`,
-        exit: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) bearish on a ${rules.exitTf}-min close (filled at the next tick), or 15:14 square-off; no stop loss${rules.targetName ? `; target ${rules.targetName} (the option is not traded again that day)` : ", no target"}${rules.dayTarget !== null || rules.daySl !== null ? "; day limits as set" : ""}`,
+        exit: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) bearish on a ${rules.exitTf}-min close (filled at the next tick), or 15:14 square-off; ${rules.bufferExit === null ? "no stop loss" : `a tick ${rules.bufferExit} points below ${rules.levelName}`}${rules.targetName ? `; target ${rules.targetName} (the option is not traded again that day)` : ", no target"}${rules.dayTarget !== null || rules.daySl !== null ? "; day limits as set" : ""}`,
         ...limitParams(rules),
         tradeEnd: TRADE_END,
       },
