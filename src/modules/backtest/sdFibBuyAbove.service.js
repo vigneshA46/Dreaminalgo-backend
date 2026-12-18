@@ -19,7 +19,7 @@
  *     never on the candle close of an exit
  *   - exits: the Supertrend turning bearish (or already bearish) on a 5-min close, filled at the first tick after the
  *     close; square off 15:14. No stop loss unless the buffer exit is on (options.bufferExit: a tick that many points
- *     below the entry level closes the trade). Optional max trades per day, CE and PE together. Optional target level (one of the fib levels above the entry level): a tick
+ *     below the entry level closes the trade). Optional no-new-entry time ranges (from <= time < to). Optional max trades per day, CE and PE together. Optional target level (one of the fib levels above the entry level): a tick
  *     at or above it closes the trade and that option is not traded again that day.
  *   - entry kinds: candle close and tick (level + 8) can each be switched off (not both); the tick entry is not used with
  *     the retest. Optional weekday filter (options.skipWeekdays): no trades on those weekdays.
@@ -156,11 +156,26 @@ export function sdFibRules(raw = {}) {
     maxTrades = Number(mt.value);
     if (!Number.isInteger(maxTrades) || maxTrades < 1 || maxTrades > 100) errors.push("options.maxTrades.value must be a whole number from 1 to 100");
   }
+  const ne = o.noEntry === undefined ? { enabled: false } : o.noEntry;
+  const noEntry = []; // no NEW entries while from <= time < to
+  if (!ne || typeof ne !== "object" || typeof ne.enabled !== "boolean") errors.push("options.noEntry.enabled must be true or false");
+  else if (ne.enabled) {
+    const list = ne.ranges;
+    const ok = (x) => typeof x === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(x);
+    if (!Array.isArray(list) || !list.length || list.length > 10) errors.push("options.noEntry.ranges must be 1 to 10 ranges { from, to }");
+    else {
+      list.forEach((r, i) => {
+        if (!r || !ok(r.from) || !ok(r.to)) errors.push(`options.noEntry.ranges[${i}] needs from and to as HH:MM`);
+        else if (r.from >= r.to) errors.push(`options.noEntry.ranges[${i}]: from must be before to`);
+        else noEntry.push({ from: r.from, to: r.to });
+      });
+    }
+  }
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
   return {
     ...day, entryTf, exitTf, stPeriod, stFactor, strikeMode, strikeOffset, ltpMode, ltpValue,
     levelIdx, levelName: FIB_LEVELS[levelIdx][0], retest, candleEntry, tickEntry,
-    maxTrades, bufferExit, targetIdx, targetName: targetIdx >= 0 ? FIB_LEVELS[targetIdx][0] : null,
+    noEntry, maxTrades, bufferExit, targetIdx, targetName: targetIdx >= 0 ? FIB_LEVELS[targetIdx][0] : null,
   };
 }
 
@@ -413,16 +428,17 @@ class SdFibDaySim {
   }
 
   enter(leg, price, how, why) {
+    if (this.rules.noEntry.some((r) => r.from <= this.now && this.now < r.to)) return false; // inside a no-entry range
     const max = this.rules.maxTrades;
     if (max !== null && this.trades.length + Object.values(this.legs).filter((l) => l.position).length >= max) {
       if (!this.maxLogged) this.log("SKIP", `${leg.name} entry skipped: the day's ${max} trade(s) are used up`, { side: leg.name });
       this.maxLogged = true;
-      return;
+      return false;
     }
     const floor = this.bufferLevel(leg);
     if (floor !== null && price <= floor + 1e-9) {
       this.log("SKIP", `${leg.name} entry skipped: ${price.toFixed(2)} is already at or below the buffer exit ${floor}`, { side: leg.name });
-      return;
+      return false;
     }
     leg.position = true;
     leg.entryPrice = price;
@@ -434,6 +450,7 @@ class SdFibDaySim {
     this.log("ENTRY", `BUY ${leg.name} ${leg.strike} @ ${price.toFixed(2)} | ${why} | Supertrend ${leg.entrySt ? leg.entrySt.trend + " " + leg.entrySt.value : "not ready"}`, {
       side: leg.name, strike: leg.strike, price: round(price), entryType: how,
     });
+    return true;
   }
 
   exit(leg, price, reason, kind) {
@@ -567,8 +584,7 @@ class SdFibDaySim {
 
     if (ltp < P) leg.armed = true; // price has traded below the entry level
     if (!leg.position && !exitedNow && leg.retest && leg.st.dir === -1 && ltp <= P + 1e-9) {
-      this.enter(leg, ltp, "RETEST", `retest: price ${ltp.toFixed(2)} came back to ${L.entryName} ${P} after the ${this.rules.entryTf}-min close above it (${leg.retest.close})`);
-      leg.retest = null;
+      if (this.enter(leg, ltp, "RETEST", `retest: price ${ltp.toFixed(2)} came back to ${L.entryName} ${P} after the ${this.rules.entryTf}-min close above it (${leg.retest.close})`)) leg.retest = null;
     }
     if (this.rules.tickEntry && !exitedNow && !leg.position && leg.armed && leg.st.dir === -1 && leg.prevTick !== null && leg.prevTick < L.trigger && ltp >= L.trigger) {
       this.enter(leg, ltp, "TICK", `tick ${ltp.toFixed(2)} crossed up through ${L.entryName} ${P} + ${TICK_BUFFER} = ${L.trigger}`);
@@ -743,6 +759,7 @@ export async function runNiftySdFibBuyAboveStBacktest(input) {
         entryLevel: rules.levelName,
         retest: rules.retest,
         targetLevel: rules.targetName || "off",
+        noEntry: rules.noEntry.length ? rules.noEntry.map((r) => `${r.from}-${r.to}`).join(", ") : false,
         maxTrades: rules.maxTrades === null ? "no limit" : rules.maxTrades,
         bufferExit: rules.bufferExit === null ? "off" : `${rules.bufferExit} points below the entry level`,
         candleEntry: rules.candleEntry,
