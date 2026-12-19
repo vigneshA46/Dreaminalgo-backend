@@ -78,6 +78,7 @@ export const RANGE_DEFAULTS = {
   pointEntry: { enabled: false, value: 5 }, // tick `value` points beyond the line
   slType: "both", // both | close | tick | colour (Heikin Ashi: no line stop, colourExit.value opposite candles exit)
   slBuffer: 0, // tick stop: points beyond the stop line
+  pointStop: { enabled: false, value: 8 }, // trades entered on a tick: stop = a tick this many points beyond the line + a candle close beyond it
   slLine: "opposite", // opposite (the other line of the range) | entry (the broken line)
   tradeSl: { enabled: false, unit: "points", value: 20 },
   sideTarget: "trade", // trade | none
@@ -150,6 +151,14 @@ export function rangeRules(raw = {}) {
     const v = Number(pe.value);
     if (!Number.isFinite(v) || v < 0) errors.push("options.pointEntry.value must be 0 or more points");
     else buffer = v;
+  }
+  const ps = merged.pointStop;
+  let pointStop = null;
+  if (!ps || typeof ps !== "object" || typeof ps.enabled !== "boolean") errors.push("options.pointStop.enabled must be true or false");
+  else if (ps.enabled) {
+    const v = Number(ps.value);
+    if (!Number.isFinite(v) || v < 0) errors.push("options.pointStop.value must be 0 or more points");
+    else pointStop = { value: v };
   }
   if (closeEntry === false && buffer === null) errors.push("options.closeEntry and options.pointEntry cannot both be off");
 
@@ -225,6 +234,8 @@ export function rangeRules(raw = {}) {
     slLine: single ? "entry" : slLine, lotIncreaseOn,
     // "close" switches the line's tick stop off; the close check itself is skipped for the colour stop. A candle trail is hit on a tick
     colourStop, slType: colourStop ? (candleTrail ? "tick" : "close") : pivot.slType,
+    // only for the line stop: not with the colour exit, the candle trail or without a range line
+    pointStop: noRange || colourStop || candleTrail ? null : pointStop,
     allowReentry: merged.allowReentry, maxTrades,
     sell: tradeType === "sell",
   };
@@ -507,7 +518,7 @@ class RangeTracingDaySim extends PivotBasedDaySim {
     const name = r.heikin ? "Heikin Ashi candle" : "Candle";
 
     if (leg.position) {
-      if (r.slType !== "tick" && !leg.trailOn && !r.colourStop) {
+      if (this.stopType(leg) !== "tick" && !leg.trailOn && !r.colourStop) {
         const pv = this.slRef(leg);
         if (up ? c < pv[1] : c > pv[1]) {
           this.exitPosition(leg, opt, `${name} close ${round(c, 2)} ${up ? "<" : ">"} ${pv[0]} ${pv[1]}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
@@ -719,7 +730,7 @@ export async function runRangeTracingBacktest(input) {
         strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY ${rules.mode === "index" ? "at the entry" : SELECT_BAR}` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
         strikeChange: rules.mode === "index" ? "not used (strike chosen at entry)" : rules.roll ? `${rules.roll.lower} - ${rules.roll.upper}` : "off",
         entry: [rules.closeEntry ? (rules.noRange ? `${rules.confirmCandles === 2 ? "2 candles in a row" : "a candle"} of the trade's colour` : `${rules.confirmCandles === 2 ? "2 candle closes in a row" : "candle close"} beyond the line`) : null, rules.buffer === null ? null : `tick ${rules.buffer} points beyond the line`].filter(Boolean).join(" or "),
-        stopLoss: rules.colourStop && !rules.candleTrail ? `colour change: ${rules.colourExit} opposite Heikin Ashi candle(s) in a row, sold at the next candle's open` : rules.candleTrail ? `${rules.candleTrail.back === 2 ? "the candle before the previous one" : "previous candle"} low / high${rules.candleTrail.buffer ? ` with a ${rules.candleTrail.buffer} point buffer` : ""}, never backwards` : rules.noRange ? "the signal candle's low / high" : `${rules.slType === "both" ? "candle close and tick" : rules.slType === "close" ? "candle close" : "tick"} on ${rules.slLine === "opposite" ? "the other line of the range" : "the broken line"} (tick buffer ${rules.slBuffer})`,
+        stopLoss: rules.colourStop && !rules.candleTrail ? `colour change: ${rules.colourExit} opposite Heikin Ashi candle(s) in a row, sold at the next candle's open` : rules.candleTrail ? `${rules.candleTrail.back === 2 ? "the candle before the previous one" : "previous candle"} low / high${rules.candleTrail.buffer ? ` with a ${rules.candleTrail.buffer} point buffer` : ""}, never backwards` : rules.noRange ? "the signal candle's low / high" : `${rules.slType === "both" ? "candle close and tick" : rules.slType === "close" ? "candle close" : "tick"} on ${rules.slLine === "opposite" ? "the other line of the range" : "the broken line"} (tick buffer ${rules.slBuffer})${rules.pointStop ? `; trades entered on a tick: a tick ${rules.pointStop.value} points beyond the line or a candle close beyond it` : ""}`,
         tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : "₹"} from the entry` : false,
         sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "₹"} per trade`,
         allowReentry: rules.allowReentry,

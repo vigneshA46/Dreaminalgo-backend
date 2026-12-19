@@ -694,13 +694,22 @@ export class PivotBasedDaySim {
     return {};
   }
 
+  /** how the line stop works for this trade: a trade entered on a tick can have its own (point entry stop: tick N points beyond the line + candle close) */
+  stopType(leg) {
+    return this.rules.pointStop && leg.entryType === "TICK" ? "both" : this.rules.slType;
+  }
+
+  stopBuffer(leg) {
+    return this.rules.pointStop && leg.entryType === "TICK" ? this.rules.pointStop.value : this.rules.slBuffer;
+  }
+
   onCandleClose(leg, candle, sig, opt) {
     const [o, h, l, c] = candle;
     const d = leg.dir;
 
     // ---- candle close stop loss (index chart in index mode) ----
     if (leg.position) {
-      if (this.rules.slType !== "tick" && !leg.trailOn) {
+      if (this.stopType(leg) !== "tick" && !leg.trailOn) {
         const pv = this.slRef(leg);
         if (d > 0 ? c < pv[1] : c > pv[1]) {
           this.exitPosition(leg, opt, `Candle close ${c} ${d > 0 ? "<" : ">"} ${pv[0]} ${pv[1]}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
@@ -782,10 +791,11 @@ export class PivotBasedDaySim {
     }
 
     // ---- pivot stop (tick), until a trail has started ----
-    if (r.slType !== "close" && !leg.trailOn) {
+    if (this.stopType(leg) !== "close" && !leg.trailOn) {
       const pv = this.slRef(leg);
-      if (d > 0 ? sig <= pv[1] - r.slBuffer + 1e-9 : sig >= pv[1] + r.slBuffer - 1e-9) {
-        this.exitPosition(leg, opt, `Tick ${sig.toFixed(2)} ${d > 0 ? "<=" : ">="} ${pv[0]} ${pv[1]} ${d > 0 ? "-" : "+"} ${r.slBuffer}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
+      const sb = this.stopBuffer(leg);
+      if (d > 0 ? sig <= pv[1] - sb + 1e-9 : sig >= pv[1] + sb - 1e-9) {
+        this.exitPosition(leg, opt, `Tick ${sig.toFixed(2)} ${d > 0 ? "<=" : ">="} ${pv[0]} ${pv[1]} ${d > 0 ? "-" : "+"} ${sb}${this.isIndex ? " (NIFTY)" : ""}`, "SL");
         return true;
       }
     }
@@ -906,9 +916,9 @@ export class PivotBasedDaySim {
     const d = leg.dir;
     const lv = leg.levels.map((x) => x[1]);
     if (leg.position) {
-      if (r.slType !== "close" && !leg.trailOn) {
+      if (this.stopType(leg) !== "close" && !leg.trailOn) {
         const pv = this.slRef(leg);
-        lv.push(d > 0 ? pv[1] - r.slBuffer : pv[1] + r.slBuffer);
+        lv.push(d > 0 ? pv[1] - this.stopBuffer(leg) : pv[1] + this.stopBuffer(leg));
       }
       if (r.trail.mode === "heikin" && leg.trailOn && leg.trailStop !== null) lv.push(leg.trailStop);
     } else {
