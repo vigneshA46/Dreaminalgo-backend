@@ -1,5 +1,6 @@
 import express from "express";
 import authenticate from "../../middlewares/authenticate.js";
+import requireForex from "../../middlewares/requireForex.js";
 import requireMarketData from "../../middlewares/requireMarketData.js";
 import * as c from "./marketData.controller.js";
 import * as f from "./forexData.controller.js";
@@ -11,9 +12,9 @@ router.get("/access", authenticate, c.access);
 
 /* everything else: only users with users.ismarketdataallowed */
 /* forex (gold) 1-minute bars from the separate forex bucket */
-router.get("/forex/instruments", authenticate, requireMarketData, f.instruments);
-router.get("/forex/:symbol/bars", authenticate, requireMarketData, f.bars);
-router.get("/forex/:symbol/daily", authenticate, requireMarketData, f.daily);
+router.get("/forex/instruments", authenticate, requireForex, f.instruments);
+router.get("/forex/:symbol/bars", authenticate, requireForex, f.bars);
+router.get("/forex/:symbol/daily", authenticate, requireForex, f.daily);
 
 router.get("/indices", authenticate, requireMarketData, c.indices);
 router.get("/:index/days", authenticate, requireMarketData, c.days);

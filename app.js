@@ -33,10 +33,11 @@ import exitmoniterRoutes from "./src/modules/exit_moniter/exitMonitor.routes.js"
 import backtestRoutes from "./src/modules/backtest/backtest.routes.js"
 import backtestAccessRoutes from "./src/modules/backtestaccess/backtestAccess.routes.js"
 import marketDataRoutes from "./src/modules/marketdata/marketData.routes.js"
-import { ensureMarketDataColumn } from "./src/modules/marketdata/marketData.service.js"
+import { ensureMarketDataColumn, ensureForexColumn } from "./src/modules/marketdata/marketData.service.js"
 import "./autoDeploy.job.js"
 import "./src/modules/jobs/marketDataSync.job.js"
 
+ensureForexColumn(); // users.isforexallowed (forex / gold data and backtests), off by default
 ensureMarketDataColumn(); // users.ismarketdataallowed (premium market charts), off by default
 
 const app = express();

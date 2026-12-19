@@ -25,7 +25,11 @@ const wrap = (fn, ttl = 0) => async (req, res) => {
   }
 };
 
-export const access = wrap(async (req) => ({ allowed: await service.getAccess(req.user.id) }));
+export const access = wrap(async (req) => {
+  const f = await service.getAccessFlags(req.user.id);
+  /* allowed = may open the Market Charts page at all; marketData = NIFTY / SENSEX data; forex = gold data */
+  return { allowed: f.marketData || f.forex, marketData: f.marketData, forex: f.forex };
+});
 export const indices = wrap(() => service.listIndices().then((list) => ({ indices: list })));
 export const days = wrap((req) => service.tradingDays(req.params.index), SHORT);
 export const expiries = wrap((req) => service.listExpiries(req.params.index, req.query), (o) => (o.search && !o.search.ready ? 0 : SHORT));

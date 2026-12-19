@@ -44,10 +44,25 @@ export const ensureMarketDataColumn = () => {
   return columnReady;
 };
 
-export const getAccess = async (userId) => {
-  const { rows } = await pool.query("SELECT ismarketdataallowed FROM users WHERE id = $1", [userId]);
-  return !!rows[0]?.ismarketdataallowed;
+let forexColumnReady = null;
+/** adds users.isforexallowed (default off) when it is missing; safe to call any number of times */
+export const ensureForexColumn = () => {
+  forexColumnReady ||= pool
+    .query("ALTER TABLE users ADD COLUMN IF NOT EXISTS isforexallowed BOOLEAN NOT NULL DEFAULT FALSE")
+    .catch((e) => {
+      forexColumnReady = null;
+      console.error("[market-data] could not add users.isforexallowed:", e.message);
+    });
+  return forexColumnReady;
 };
+
+/** { marketData, forex } of a user: the NIFTY market charts flag and the forex (gold) flag */
+export const getAccessFlags = async (userId) => {
+  const { rows } = await pool.query("SELECT ismarketdataallowed, isforexallowed FROM users WHERE id = $1", [userId]);
+  return { marketData: !!rows[0]?.ismarketdataallowed, forex: !!rows[0]?.isforexallowed };
+};
+
+export const getAccess = async (userId) => (await getAccessFlags(userId)).marketData;
 
 export const setMarketDataAllowed = async (userId, enabled) => {
   const { rows } = await pool.query(

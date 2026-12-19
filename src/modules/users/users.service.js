@@ -5,7 +5,7 @@ import bcrypt from 'bcrypt';
 /* Get own profile */
 export const getMe = async (userId) => {
   const { rows } = await pool.query(
-    'SELECT id, email, fullname, role, isactive, createdat, tokens, iscustomexit, ismarketdataallowed FROM users WHERE id = $1',
+    'SELECT id, email, fullname, role, isactive, createdat, tokens, iscustomexit, ismarketdataallowed, isforexallowed FROM users WHERE id = $1',
     [userId]
   );
   return rows[0];
@@ -33,7 +33,7 @@ export const updateMe = async (userId, data) => {
 /* Admin: get all users */
 export const getAllUsers = async () => {
   const { rows } = await pool.query(
-    `SELECT id, email, fullname, role, isactive, createdat, tokens, mobile_number, passwordhash , status, remarks, iscustomexit, ismarketdataallowed
+    `SELECT id, email, fullname, role, isactive, createdat, tokens, mobile_number, passwordhash , status, remarks, iscustomexit, ismarketdataallowed, isforexallowed
      FROM users 
      ORDER BY createdat DESC`
   );
@@ -43,7 +43,7 @@ export const getAllUsers = async () => {
 /* Admin: get single user */
 export const getUserById = async (id) => {
   const { rows } = await pool.query(
-    'SELECT id, email, fullname, role, isactive, tokens , mobile_number, iscustomexit, ismarketdataallowed FROM users WHERE id = $1',
+    'SELECT id, email, fullname, role, isactive, tokens , mobile_number, iscustomexit, ismarketdataallowed, isforexallowed FROM users WHERE id = $1',
     [id]
   );
   return rows[0];
@@ -73,6 +73,21 @@ export const setMarketDataAllowed = async (userId, enabled) => {
          updatedat = NOW()
      WHERE id = $2
      RETURNING id, email, fullname, ismarketdataallowed`,
+    [enabled, userId]
+  );
+
+  return rows[0];
+};
+
+
+/* Admin: enable / disable forex (gold) data and backtests */
+export const setForexAllowed = async (userId, enabled) => {
+  const { rows } = await pool.query(
+    `UPDATE users
+     SET isforexallowed = $1,
+         updatedat = NOW()
+     WHERE id = $2
+     RETURNING id, email, fullname, isforexallowed`,
     [enabled, userId]
   );
 
