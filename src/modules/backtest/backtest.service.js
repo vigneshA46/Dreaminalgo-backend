@@ -22,7 +22,7 @@
 
 import axios from "axios";
 import { CloudflareData } from "./cloudflareData.js";
-import { parseMarket } from "./market.js";
+import { parseMarket, money } from "./market.js";
 import { ForexData } from "./forexBacktestData.js";
 
 // =========================
@@ -352,10 +352,15 @@ function isExpiryDay(dd) {
   return tvs.length > 0 && Math.min(...tvs) < EXPIRY_TV_MAX;
 }
 
-function prevDayOhlc(bars) {
+function prevDayOhlc(bars, mk = null) {
   if (!bars) return null;
   const keys = Object.keys(bars).sort();
   if (!keys.length) return null;
+  if (mk?.gold) {
+    // gold has no closing auction: the close is the last 1-min close of the window
+    const all = Object.values(bars);
+    return { high: Math.max(...all.map((b) => b[1])), low: Math.min(...all.map((b) => b[2])), close: round(bars[keys[keys.length - 1]][3], 2) };
+  }
   const last30 = keys.filter((k) => k >= "15:00" && k <= "15:29").map((k) => bars[k]);
   if (!last30.length) return null;
   const vol = last30.reduce((s, b) => s + b[4], 0);
@@ -838,7 +843,7 @@ function legReport(leg) {
   };
 }
 
-export function buildSummary(days) {
+export function buildSummary(days, mk = null) {
   const ok = days.filter((d) => d.status === "ok");
   if (!ok.length) return { summary: null, analysis: ["No traded days in this range."] };
 
@@ -901,16 +906,20 @@ export function buildSummary(days) {
     expiryDaysPnl: round(expiryDays.reduce((s, d) => s + d.dayPnl, 0)),
   };
 
-  const inr = (x) => `${x < 0 ? "-" : ""}₹${Math.abs(Math.round(x)).toLocaleString("en-IN")}`;
+  const gold = !!mk?.gold;
+  const inr = gold ? (x) => money(x, mk) : (x) => `${x < 0 ? "-" : ""}₹${Math.abs(Math.round(x)).toLocaleString("en-IN")}`;
   const analysis = [];
   analysis.push(`Strategy ${total >= 0 ? "made" : "lost"} ${inr(Math.abs(total))} over ${ok.length} days; ` +
     `${Math.round((100 * winDays.length) / ok.length)}% of days were green.`);
+  const [nA, nB] = gold ? ["BUY", "SELL"] : ["CE", "PE"];
   if (ceTot * peTot < 0) {
-    analysis.push(`${ceTot > peTot ? "CE" : "PE"} side carried the result (CE ${inr(ceTot)} vs PE ${inr(peTot)}).`);
+    analysis.push(`${ceTot > peTot ? nA : nB} side carried the result (${nA} ${inr(ceTot)} vs ${nB} ${inr(peTot)}).`);
   } else {
-    analysis.push(`Both sides contributed in the same direction (CE ${inr(ceTot)}, PE ${inr(peTot)}).`);
+    analysis.push(`Both sides contributed in the same direction (${nA} ${inr(ceTot)}, ${nB} ${inr(peTot)}).`);
   }
-  if (wins.length && losses.length) {
+  if (gold && wins.length && losses.length) {
+    analysis.push(`Trade win rate is ${Math.round((100 * wins.length) / trades.length)}% with avg win / avg loss ${((grossWin / wins.length) / (grossLoss / losses.length)).toFixed(2)}.`);
+  } else if (wins.length && losses.length) {
     const ratio = (grossWin / wins.length) / (grossLoss / losses.length);
     analysis.push(`Trade win rate is ${Math.round((100 * wins.length) / trades.length)}% with avg win / avg loss ${ratio.toFixed(2)} — ` +
       `the lot ladder (+1 lot on every ${SL_PER_LOT_STEP}nd SL in a row, up to ${MAX_LOT}) is what turns the fewer target hits into profit.`);
@@ -921,10 +930,12 @@ export function buildSummary(days) {
     const part = (list, what) => (list.length ? `${list.length} day(s) by the day MTM ${what} (${inr(list.reduce((s, d) => s + d.dayPnl, 0))})` : null);
     analysis.push(`The day MTM limit ended ${[part(lossStops, "SL"), part(profitStops, "target")].filter(Boolean).join(" and ")}.`);
   }
-  if (maxLot >= 8) analysis.push(`Lots climbed to ${maxLot} at least once — watch margin and slippage at that size.`);
+  if (!gold && maxLot >= 8) analysis.push(`Lots climbed to ${maxLot} at least once — watch margin and slippage at that size.`);
   if (expiryDays.length) analysis.push(`Expiry days: ${expiryDays.length} day(s), net ${inr(summary.expiryDaysPnl)}.`);
-  analysis.push("P&L is gross: no brokerage, taxes or slippage. Fills come from 1-min bars " +
-    "(O-L-H-C / O-H-L-C path), so treat it as an estimate, not tick-exact.");
+  analysis.push((gold
+    ? `P&L is in USD${mk.spread > 0 ? ` after a spread of ${mk.spread} points per trade` : " before any spread, commission or swap"}. `
+    : "P&L is gross: no brokerage, taxes or slippage. ") +
+    "Fills come from 1-min bars (O-L-H-C / O-H-L-C path), so treat it as an estimate, not tick-exact.");
 
   return { summary, analysis };
 }

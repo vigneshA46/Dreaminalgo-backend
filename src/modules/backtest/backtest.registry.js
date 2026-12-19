@@ -71,6 +71,7 @@ export const BACKTEST_STRATEGIES = {
       "Candle-close and / or tick-through-the-line entry, optional first-entry rule (close beyond the first candle's close), exit when the Supertrend turns, per-trade SL / target (points or money), " +
       "trailing (points / money / Heikin Ashi), re-entry switches after a stop / target, max trades per day, lots with +N after M stops (or targets), day MTM target / SL.",
     run: runSupertrendStrategyBacktest,
+    markets: ["nifty", "xauusd"],
   },
   range_tracing_strategy: {
     title: "Range_tracing_strategy",
@@ -92,6 +93,7 @@ export const BACKTEST_STRATEGIES = {
       "(fixed or recover loss), cumulative side target, trailing (points / money / Heikin Ashi), EMA / VWAP confirmation, re-arm, close or tick based SL, " +
       "day MTM target / SL. Defaults reproduce the old cumulative strategy.",
     run: runPivotOptionBuyingCumRangeBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_option_pivot_buffer: {
     title: "nifty_option_pivot_buffer",

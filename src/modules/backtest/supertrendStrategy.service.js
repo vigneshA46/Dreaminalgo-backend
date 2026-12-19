@@ -26,8 +26,9 @@
  * LOTS        start lot, +N lots after every M-th stop (or target) in a row, up to the max lot (as the range strategy)
  */
 
-import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE, TRADE_START, TRADE_END } from "./backtest.service.js";
-import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
+import { BacktestError, round, minutesBetween, buildSummary } from "./backtest.service.js";
+import { runDays, validateSkipWeekdays } from "./backtestRunner.js";
+import { NIFTY_MARKET, money } from "./market.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
@@ -63,6 +64,7 @@ export const ST_DEFAULTS = {
   daySl: { enabled: true, value: 10000 },
 };
 
+const toMinutes = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 const trendOf = (dir) => (dir === null || dir === undefined ? null : dir === -1 ? "buy" : "sell");
 
@@ -154,23 +156,23 @@ class SupertrendDaySim extends PivotBasedDaySim {
   // ---------- indicator ----------
 
   setup() {
-    if (!Object.keys(this.index).length) return { error: "no NIFTY index data for this day" };
+    if (!Object.keys(this.index).length) return { error: `no ${this.name} index data for this day` };
     const r = this.rules;
     const tf = r.timeframe;
     const st = newSt();
-    for (const d of this.history) for (const c of buildCandles(d.bars, tf)) stStep(st, c, r.stPeriod, r.stFactor);
-    const today = buildCandles(this.index, tf);
+    for (const d of this.history) for (const c of buildCandles(d.bars, tf, this.mk.open, this.mk.dataEnd)) stStep(st, c, r.stPeriod, r.stFactor);
+    const today = buildCandles(this.index, tf, this.mk.open, this.mk.dataEnd);
     for (const c of today) {
       const x = stStep(st, c, r.stPeriod, r.stFactor);
       this.stBy.set(c.start, { dir: x.dir, prevDir: x.prevDir, value: x.value, end: c.end });
     }
-    this.refLine = this.index["09:15"] ? this.index["09:15"][3] : null;
+    this.refLine = this.index[this.mk.open] ? this.index[this.mk.open][3] : null;
     for (const leg of Object.values(this.legs)) {
       leg.levels = [];
       leg.firstLevels = [];
       leg.skipFirstCandle = false;
     }
-    return { start: "09:15" };
+    return { start: this.mk.open };
   }
 
   /** remembers which candle just completed (its start minute) and the Supertrend after it */
@@ -178,7 +180,7 @@ class SupertrendDaySim extends PivotBasedDaySim {
     const kPrev = leg.bucket ? leg.bucket.k : null;
     const out = super.feed(leg, bar);
     if (out?.candle && kPrev !== null) {
-      this.closedStart = toHHMM(555 + kPrev * this.rules.timeframe);
+      this.closedStart = toHHMM(toMinutes(this.mk.open) + kPrev * this.rules.timeframe);
       this.cur = this.stBy.get(this.closedStart) || null;
     } else this.closedStart = null;
     return out;
@@ -194,7 +196,7 @@ class SupertrendDaySim extends PivotBasedDaySim {
   /** the day's first entry (switch on) must also be beyond the first candle's close; null = not allowed yet */
   beyondRef(leg, price) {
     if (!this.rules.firstCandle || this.trades.length > 0 || this.everEntered) return true;
-    if (this.refLine === null || this.now < "09:16") return false;
+    if (this.refLine === null || this.now < this.mk.select) return false;
     return leg.name === "CE" ? price > this.refLine : price < this.refLine;
   }
 
@@ -302,7 +304,7 @@ class SupertrendDaySim extends PivotBasedDaySim {
   run() {
     const prep = this.setup();
     if (prep.error) return prep.error;
-    for (const hhmm of minutesBetween(prep.start, "15:29")) {
+    for (const hhmm of minutesBetween(prep.start, this.mk.dataEnd)) {
       this.now = hhmm;
       // the leg that holds the position goes first, so an exit on a candle close frees the entry of the other side
       const order = this.legs.PE.position && !this.legs.CE.position ? ["PE", "CE"] : ["CE", "PE"];
@@ -310,20 +312,20 @@ class SupertrendDaySim extends PivotBasedDaySim {
         const leg = this.legs[side];
         const bar = this.index[hhmm];
         if (bar) this.runBar(leg, bar);
-        else if (hhmm >= TRADE_END) {
+        else if (hhmm >= this.mk.tradeEnd) {
           this.t = 0;
           this.onTick(leg, leg.sigLtp ?? leg.ltp, null);
         }
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll("TIME EXIT 15:14");
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
     return null;
   }
 
   dayExtras() {
     const tf = this.rules.timeframe;
-    const rows = aggregateBars(this.index, tf).map((c) => {
+    const rows = aggregateBars(this.index, tf, this.mk.open, this.mk.dataEnd).map((c) => {
       const s = this.stBy.get(c.time);
       return { ...c, supertrend: s && s.value !== null ? round(s.value, 3) : null, trend: s ? trendOf(s.dir) : null };
     });
@@ -332,15 +334,15 @@ class SupertrendDaySim extends PivotBasedDaySim {
       referenceLine: this.refLine === null ? null : round(this.refLine, 2),
       charts: [
         indexChart({
-          title: `NIFTY ${tf}-min · Supertrend (${this.rules.stPeriod}, ${this.rules.stFactor})`,
-          subtitle: "Supertrend of the NIFTY index; entries and exits are the traded options",
+          title: `${this.name} ${tf}-min · Supertrend (${this.rules.stPeriod}, ${this.rules.stFactor})`,
+          subtitle: `Supertrend of the ${this.name} ${this.mk.gold ? "price" : "index"}; entries and exits are the traded ${this.mk.gold ? "positions" : "options"}`,
           tf,
           rows,
           lines: [{ name: `Supertrend (${this.rules.stPeriod}, ${this.rules.stFactor})`, color: "#2f9e44", key: "supertrend", colorKey: "trend", colorMap: { buy: "#2f9e44", sell: "#e03131" }, width: 1.8 }],
           levels,
           markers: indexMarkers(this.trades),
         }),
-        ...optionTradeCharts(this.data, this.trades, tf),
+        ...optionTradeCharts(this.data, this.trades, tf, this.mk),
       ],
     };
   }
@@ -352,9 +354,11 @@ class SupertrendDaySim extends PivotBasedDaySim {
 
 export async function runSupertrendStrategyBacktest(input) {
   const rules = stRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
 
   const assemble = (run) => {
-    const { summary, analysis } = buildSummary(run.days);
+    const { summary, analysis } = buildSummary(run.days, mk);
     const ok = run.days.filter((d) => d.status === "ok");
     for (const d of ok) {
       d.tickEntries = d.trades.filter((t) => t.entryType === "TICK").length;
@@ -383,16 +387,17 @@ export async function runSupertrendStrategyBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        description: "Supertrend of the NIFTY index: bullish buys a CE, bearish buys a PE; the strike is chosen at the entry",
-        supertrend: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) on NIFTY ${rules.timeframe}-min candles, previous days loaded so it is warmed up`,
+        lotSize: mk.lotSize,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        description: mk.gold ? "Supertrend of the gold price: bullish buys gold (BUY), bearish sells it (SELL)" : "Supertrend of the NIFTY index: bullish buys a CE, bearish buys a PE; the strike is chosen at the entry",
+        supertrend: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so it is warmed up`,
         candleMinutes: rules.timeframe,
-        strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY at the entry` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
+        strike: mk.gold ? "not used (gold has no strikes)" : rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY at the entry` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
         entry: [rules.closeEntry ? "candle close with the Supertrend on the trade's side" : null, rules.tickEntry ? "tick through the Supertrend line" : null].filter(Boolean).join(" or "),
-        firstCandle: rules.firstCandle ? "the first entry of the day needs a close beyond the close of the first 1-min candle (09:15)" : false,
+        firstCandle: rules.firstCandle ? `the first entry of the day needs a close beyond the close of the first 1-min candle (${mk.open})` : false,
         exit: "Supertrend turning against the trade on a candle close" + (rules.trail.mode !== "off" ? " (replaced by the trailing stop once it has started)" : ""),
-        tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : "₹"} from the entry` : false,
-        sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "₹"} per trade`,
+        tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : mk.symbol} from the entry` : false,
+        sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : mk.symbol} per trade`,
         reentryAfterSl: rules.reentrySl,
         reentryAfterTarget: rules.reentryTarget,
         maxTrades: rules.maxTrades === null ? false : rules.maxTrades,
@@ -402,7 +407,7 @@ export async function runSupertrendStrategyBacktest(input) {
         trail: rules.trail.mode === "off" ? false : rules.trail.mode === "heikin" ? `Heikin Ashi ${rules.trail.haTf}-min` : `${rules.trail.mode}: start ${rules.trail.start}, step ${rules.trail.step}`,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
-        tradeWindow: [TRADE_START, TRADE_END],
+        tradeWindow: [toHHMM(toMinutes(mk.select) + 1), mk.tradeEnd],
         noEntry: rules.noEntry.length ? rules.noEntry.map((r) => `${r.from}-${r.to}`).join(", ") : false,
         skipWeekdays: Array.isArray(input.options?.skipWeekdays) ? input.options.skipWeekdays : [],
       },

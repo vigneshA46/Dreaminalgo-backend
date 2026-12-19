@@ -82,7 +82,7 @@ export function parseMarket(body, errors) {
 
 /** money text in the currency of the market: ₹1,23,456 / $1,234 */
 export const money = (x, mk = NIFTY_MARKET) => {
-  const n = Math.round(Math.abs(x));
+  const n = Math.abs(Math.round(x)); // same rounding as the old NIFTY text
   return `${x < 0 ? "-" : ""}${mk.symbol}${n.toLocaleString(mk.gold ? "en-US" : "en-IN")}`;
 };
 
