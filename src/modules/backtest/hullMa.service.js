@@ -23,8 +23,9 @@
  *   - no entries from 15:14, open trade squared off at 15:14
  */
 
-import { round, minutesBetween, LOTSIZE, TRADE_END, BacktestError } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { round, minutesBetween, BacktestError } from "./backtest.service.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { indexChart, indexMarkers, optionTradeCharts } from "./charts.js";
 
 // =========================
@@ -114,15 +115,15 @@ export function hullSeries(closes, n = HMA_PERIOD) {
 }
 
 /** candles of one day's 1-min index bars, aligned to 09:15: [{ start, end, open, high, low, close }] */
-function buildCandles(bars, tf) {
+function buildCandles(bars, tf, open = "09:15", last = "15:29") {
   const out = [];
-  for (const hhmm of minutesBetween("09:15", "15:29")) {
+  for (const hhmm of minutesBetween(open, last)) {
     const b = bars[hhmm];
     if (!b) continue;
-    const k = Math.floor((toMin(hhmm) - toMin("09:15")) / tf);
+    const k = Math.floor((toMin(hhmm) - toMin(open)) / tf);
     let c = out[out.length - 1];
     if (!c || c.k !== k) {
-      c = { k, start: toHHMM(toMin("09:15") + k * tf), end: toHHMM(toMin("09:15") + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
+      c = { k, start: toHHMM(toMin(open) + k * tf), end: toHHMM(toMin(open) + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
       out.push(c);
     } else {
       c.high = Math.max(c.high, b[1]);
@@ -141,9 +142,15 @@ class HullDaySim {
   static needsPrev = false;
   static needsIndex = true;
   static indexHistoryDays = 4;
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
 
   constructor(day, todayData, prevData, index, ctx) {
     this.day = day;
+    this.mk = ctx?.market || NIFTY_MARKET;
+    this.lots = this.mk.lots ?? LOTS;
+    this.name = this.mk.gold ? "Gold" : "NIFTY";
+    // first colour is read 15 minutes after the open (09:30 on NIFTY)
+    this.signalStart = this.mk.gold ? toHHMM(toMin(this.mk.open) + 15) : SIGNAL_START;
     this.data = todayData;
     this.index = index || {};
     this.history = ctx?.history || [];
@@ -177,14 +184,14 @@ class HullDaySim {
       dayStoppedBy: this.dayStoppedBy,
       charts: [
         indexChart({
-          title: `NIFTY ${tf}-min · Hull MA 24`,
+          title: `${this.name} ${tf}-min · Hull MA 24`,
           subtitle: "green = Hull MA rising, red = falling",
           tf,
           rows,
           lines: [{ name: "Hull MA 24", color: "#2f9e44", key: "hma", colorKey: "color", colorMap: { green: "#2f9e44", red: "#e03131" }, width: 2 }],
           markers: [...signals, ...indexMarkers(this.trades)],
         }),
-        ...optionTradeCharts(this.data, this.trades, tf),
+        ...optionTradeCharts(this.data, this.trades, tf, this.mk),
       ],
     };
   }
@@ -196,20 +203,21 @@ class HullDaySim {
     if (!this.legs[side].strikesUsed.includes(strike)) this.legs[side].strikesUsed.push(strike);
     this.ltp = price;
     this.log("ENTRY", `BUY ${side} ${strike} @ ${price.toFixed(2)} | HMA turned ${signal.color} on the ${signal.candle.start}-${signal.candle.end} candle ` +
-      `(NIFTY ${round(signal.candle.close)})`, { side, strike, price: round(price) });
+      `(${this.name} ${round(signal.candle.close)})`, { side, strike, price: round(price) });
   }
 
   exit(price, reason, kind) {
     const p = this.pos;
-    const pnl = (price - p.entry) * LOTSIZE * LOTS;
+    const cost = spreadCost(this.mk, this.lots); // the broker's spread, once per trade (0 when off)
+    const pnl = (price - p.entry) * this.mk.lotSize * this.lots - cost;
     this.legs[p.side].pnl += pnl;
     this.realized += pnl;
     this.trades.push({
       side: p.side,
       strike: p.strike,
       strikeType: strikeLabel(this.rules.strikeOffset),
-      lot: LOTS,
-      quantity: LOTSIZE * LOTS,
+      lot: this.lots,
+      quantity: this.mk.lotSize * this.lots,
       entryTime: p.entryTime,
       entryPrice: round(p.entry),
       exitTime: this.now,
@@ -233,7 +241,7 @@ class HullDaySim {
 
   checkDayLimits(price) {
     const p = this.pos;
-    const run = this.realized + (price - p.entry) * LOTSIZE * LOTS;
+    const run = this.realized + (price - p.entry) * this.mk.lotSize * this.lots;
     const r = this.rules;
     if (r.dayMaxLoss !== null && run <= r.dayMaxLoss + EPS) {
       this.exit(price, `Day MTM ${run.toFixed(0)} hit the day SL ${r.dayMaxLoss}`, "DAY_SL");
@@ -270,7 +278,7 @@ class HullDaySim {
   walkBar(bar) {
     const [o, h, l, c] = bar;
     const r = this.rules;
-    const qty = LOTSIZE * LOTS;
+    const qty = this.mk.lotSize * this.lots;
     const p = this.pos;
     const levels = [];
     if (r.dayMaxLoss !== null) levels.push(p.entry + (r.dayMaxLoss - this.realized) / qty);
@@ -304,10 +312,10 @@ class HullDaySim {
       const bar = this.optionBar(this.pos.side, this.pos.strike, this.now);
       this.exit(bar ? bar[0] : this.ltp, `HMA turned ${color}`, "FLIP");
     }
-    if (this.dayStoppedBy || this.now >= TRADE_END) return;
+    if (this.dayStoppedBy || this.now >= this.mk.tradeEnd) return;
     const atm = Math.round(candle.close / STRIKE_STEP) * STRIKE_STEP;
     const n = this.rules.strikeOffset;
-    const strike = side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP;
+    const strike = this.mk.gold ? this.data[side].keys().next().value : side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP;
     const bar = this.optionBar(side, strike, this.now);
     if (!bar) {
       this.log("SKIP", `${side} ${strike} has no option price at ${this.now}, signal skipped`, { side, strike });
@@ -317,12 +325,12 @@ class HullDaySim {
   }
 
   run() {
-    if (!Object.keys(this.index).length) return "no NIFTY index data for this day";
+    if (!Object.keys(this.index).length) return `no ${this.name} index data for this day`;
     const tf = this.rules.timeframe;
 
     // history (previous days, then today as it forms): the indicator runs over one unbroken series
-    const histCandles = this.history.flatMap((d) => buildCandles(d.bars, tf));
-    const todayCandles = buildCandles(this.index, tf);
+    const histCandles = this.history.flatMap((d) => buildCandles(d.bars, tf, this.mk.open, this.mk.dataEnd));
+    const todayCandles = buildCandles(this.index, tf, this.mk.open, this.mk.dataEnd);
     const all = [...histCandles, ...todayCandles];
     const closes = all.map((c) => c.close);
     const hma = hullSeries(closes);
@@ -330,7 +338,7 @@ class HullDaySim {
     const base = histCandles.length;
     this.warmup = { historyDays: this.history.length, historyCandles: base, needed: HMA_PERIOD + Math.round(Math.sqrt(HMA_PERIOD)) };
     if (base < this.warmup.needed) {
-      this.now = "09:15";
+      this.now = this.mk.open;
       this.log("WARN", `only ${base} candles of history before today (the indicator needs ${this.warmup.needed}), the first signals use a shorter window`);
     }
 
@@ -342,21 +350,21 @@ class HullDaySim {
         hma: hma[i] === undefined ? null : round(hma[i], 3), color: colorAt(i), signal: null };
     });
 
-    for (const hhmm of minutesBetween("09:15", "15:29")) {
+    for (const hhmm of minutesBetween(this.mk.open, this.mk.dataEnd)) {
       this.now = hhmm;
 
-      if (hhmm >= TRADE_END) {
+      if (hhmm >= this.mk.tradeEnd) {
         if (this.pos) {
           const bar = this.optionBar(this.pos.side, this.pos.strike, hhmm);
-          this.exit(bar ? bar[0] : this.ltp, `Day close ${TRADE_END}`, "FORCE");
+          this.exit(bar ? bar[0] : this.ltp, `Day close ${this.mk.tradeEnd}`, "FORCE");
         }
-        if (!this.closeReason) this.closeReason = `TIME EXIT ${TRADE_END}`;
+        if (!this.closeReason) this.closeReason = `TIME EXIT ${this.mk.tradeEnd}`;
         break;
       }
 
       // a candle completes on its end minute: colour check at its close
       const idx = bySignalTime.get(hhmm);
-      if (idx !== undefined && hhmm >= SIGNAL_START) {
+      if (idx !== undefined && hhmm >= this.signalStart) {
         const color = colorAt(idx);
         const candle = all[idx];
         const row = this.candleRows[idx - base];
@@ -380,7 +388,7 @@ class HullDaySim {
       }
       if (this.dayStoppedBy) break;
     }
-    if (!this.closeReason) this.closeReason = `TIME EXIT ${TRADE_END}`;
+    if (!this.closeReason) this.closeReason = `TIME EXIT ${this.mk.tradeEnd}`;
     return null;
   }
 }
@@ -395,6 +403,9 @@ export const validateHullOptions = (options) => {
 
 export async function runNiftyHullMaOptionBuyingBacktest(input) {
   const rules = hullRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const signalStart = mk.gold ? toHHMM(toMin(mk.open) + 15) : SIGNAL_START;
 
   // everything after the day loop; also used for the partial results of a background range run
   const assemble = (run) => {
@@ -407,7 +418,7 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
       if (input.slim) delete d.hmaCandles; // range runs: the day dropdowns do not show candles
     }
 
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, mk.lots ?? LOTS, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -423,7 +434,7 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
         if (by("TRADE_SL").length) parts.push(`${by("TRADE_SL").length} by the trade SL (net ${net(by("TRADE_SL"))})`);
         if (by("DAY_TARGET").length) parts.push(`${by("DAY_TARGET").length} by the day target (net ${net(by("DAY_TARGET"))})`);
         if (by("DAY_SL").length) parts.push(`${by("DAY_SL").length} by the day SL (net ${net(by("DAY_SL"))})`);
-        parts.push(`${by("FORCE").length} squared off at ${TRADE_END} (net ${net(by("FORCE"))})`);
+        parts.push(`${by("FORCE").length} squared off at ${mk.tradeEnd} (net ${net(by("FORCE"))})`);
         analysis.push(`${trades.length} trades: ${parts.join(", ")}. Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         const green = trades.filter((t) => t.signalColor === "green");
         const red = trades.filter((t) => t.signalColor === "red");
@@ -438,17 +449,18 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        indicator: `Hull MA ${HMA_PERIOD} (wma ${Math.round(HMA_PERIOD / 2)}, ${HMA_PERIOD}, ${Math.round(Math.sqrt(HMA_PERIOD))}) on NIFTY ${rules.timeframe}-min candles, previous days loaded so it is warmed up`,
+        lotSize: mk.lotSize,
+        lots: mk.lots ?? LOTS,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        indicator: `Hull MA ${HMA_PERIOD} (wma ${Math.round(HMA_PERIOD / 2)}, ${HMA_PERIOD}, ${Math.round(Math.sqrt(HMA_PERIOD))}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so it is warmed up`,
         candleMinutes: rules.timeframe,
-        strike: `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
-        signal: `from ${SIGNAL_START}: a candle close with a new colour — green buys CE, red buys PE, the other side is closed`,
+        strike: mk.gold ? "not used (gold has no strikes)" : `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
+        signal: `from ${signalStart}: a candle close with a new colour — green buys CE, red buys PE, the other side is closed`,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
         tradeTargetPoints: rules.tradeTarget === null ? false : rules.tradeTarget,
         tradeSlPoints: rules.tradeSl === null ? false : rules.tradeSl,
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

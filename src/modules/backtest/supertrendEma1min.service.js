@@ -21,8 +21,9 @@
  *   - an open position is squared off at 15:14, no entries from 15:14
  */
 
-import { round, TRADE_END, LOTSIZE, BacktestError } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { round, BacktestError } from "./backtest.service.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { EmaStDaySim } from "./emaSupertrend.service.js";
 
 // =========================
@@ -38,6 +39,7 @@ const STRIKE_STEP = 50;
 const ITM_POINTS = 200;
 const LOT_LADDER = [2, 4]; // alternates
 const BOOK_AT = 3000; // trade profit (Rs) that books half of the lots
+const BOOK_PTS = BOOK_AT / (65 * 2); // the same price distance on gold (about 23 points), whatever the lots
 const EPS = 1e-6;
 
 export const ST1M_DEFAULTS = {
@@ -84,21 +86,27 @@ class St1mDaySim extends EmaStDaySim {
   constructor(day, todayData, prevData, index, ctx) {
     super(day, todayData, prevData, index, { ...ctx, options: { timeframe: st1mRules(ctx?.options).timeframe } });
     this.rules = st1mRules(ctx?.options);
+    this.ladder = this.mk.lots === null ? LOT_LADDER : [this.mk.lots, round(this.mk.lots * 2, 2)]; // gold: your lots, then double
     this.entries = 0; // entries taken today (drives the 2, 4, 2, 4 lots)
     this.refLine = null;
     this.refTime = null;
-    const first = this.index["09:15"];
+    const first = this.index[this.mk.open];
     if (first) {
       this.refLine = first[3];
-      this.refTime = "09:16";
+      this.refTime = this.mk.select;
     }
+  }
+
+  /** trade profit (money) that books half of the lots: Rs 3,000 on NIFTY, the same price distance on gold */
+  bookMoney(lots) {
+    return this.mk.gold ? BOOK_PTS * this.mk.lotSize * lots : BOOK_AT;
   }
 
   dayExtras() {
     const ex = super.dayExtras();
     const chart = ex.charts && ex.charts[0];
     if (chart && this.refLine !== null) {
-      chart.levels = [...(chart.levels || []), { name: "09:16 reference line", value: round(this.refLine), color: "#7048e8", dash: true }];
+      chart.levels = [...(chart.levels || []), { name: `${this.mk.select} reference line`, value: round(this.refLine), color: "#7048e8", dash: true }];
     }
     return { ...ex, referenceLine: this.refLine === null ? null : round(this.refLine) };
   }
@@ -107,14 +115,14 @@ class St1mDaySim extends EmaStDaySim {
 
   enter(side, candle, why) {
     const atm = Math.round(candle.close / STRIKE_STEP) * STRIKE_STEP;
-    const strike = side === "CE" ? atm - ITM_POINTS : atm + ITM_POINTS;
+    const strike = this.mk.gold ? this.data[side].keys().next().value : side === "CE" ? atm - ITM_POINTS : atm + ITM_POINTS;
     const bar = this.optionBar(side, strike, this.now);
     if (!bar) {
       this.log("SKIP", `${side} ${strike} has no option price at ${this.now}, entry skipped`, { side, strike });
       return false;
     }
     if (!this.legs[side].strikesUsed.includes(strike)) this.legs[side].strikesUsed.push(strike);
-    const lots = LOT_LADDER[this.entries % LOT_LADDER.length];
+    const lots = this.ladder[this.entries % this.ladder.length];
     this.entries += 1;
     this.pos = {
       side, strike, entry: bar[0], entryTime: this.now, lots, left: lots, booked: false, why, entryNo: this.entries,
@@ -129,14 +137,15 @@ class St1mDaySim extends EmaStDaySim {
   /** closes `lots` of the open position at `price`; a full close ends the position */
   close(lots, price, reason, kind) {
     const p = this.pos;
-    const qty = LOTSIZE * lots;
-    const pnl = (price - p.entry) * qty;
+    const qty = this.mk.lotSize * lots;
+    const cost = spreadCost(this.mk, lots); // the broker's spread, per trade row (0 when off)
+    const pnl = (price - p.entry) * qty - cost;
     this.legs[p.side].pnl += pnl;
     this.realized += pnl;
     this.trades.push({
       side: p.side,
       strike: p.strike,
-      strikeType: "ITM4",
+      strikeType: this.mk.gold ? null : "ITM4",
       lot: lots,
       quantity: qty,
       entryLots: p.lots,
@@ -151,6 +160,7 @@ class St1mDaySim extends EmaStDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - p.entry),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(this.legs[p.side].pnl),
       dayPnlAfter: round(this.realized),
@@ -161,7 +171,7 @@ class St1mDaySim extends EmaStDaySim {
       side: p.side, strike: p.strike, price: round(price), pnl: round(pnl), exitType: kind,
     });
     p.left -= lots;
-    if (p.left <= 0) this.pos = null;
+    if (p.left <= 1e-9) this.pos = null;
   }
 
   /** the base day loop (square-off, day limits) closes whatever is left through this */
@@ -171,9 +181,9 @@ class St1mDaySim extends EmaStDaySim {
 
   bookHalf(price) {
     const p = this.pos;
-    const lots = Math.floor(p.lots / 2);
+    const lots = this.mk.gold ? round(p.lots / 2, 2) : Math.floor(p.lots / 2); // gold lots can be fractions
     p.booked = true;
-    this.close(lots, price, `Trade profit reached Rs ${BOOK_AT}: ${lots} of ${p.lots} lots booked, the rest ride`, "PARTIAL_TARGET");
+    this.close(lots, price, `Trade profit reached ${this.mk.gold ? `${round(BOOK_PTS, 1)} points` : `Rs ${BOOK_AT}`}: ${lots} of ${p.lots} lots booked, the rest ride`, "PARTIAL_TARGET");
   }
 
   /** price levels (for the open position) where something happens next: [{ price, kind }] */
@@ -181,8 +191,8 @@ class St1mDaySim extends EmaStDaySim {
     const p = this.pos;
     const r = this.rules;
     const out = [];
-    if (!p.booked) out.push({ price: p.entry + BOOK_AT / (LOTSIZE * p.lots), kind: "book" });
-    const qty = LOTSIZE * p.left;
+    if (!p.booked) out.push({ price: p.entry + this.bookMoney(p.lots) / (this.mk.lotSize * p.lots), kind: "book" });
+    const qty = this.mk.lotSize * p.left;
     if (r.dayMaxLoss !== null) out.push({ price: p.entry + (r.dayMaxLoss - this.realized) / qty, kind: "sl" });
     if (r.dayTarget !== null) out.push({ price: p.entry + (r.dayTarget - this.realized) / qty, kind: "target" });
     return out;
@@ -192,12 +202,12 @@ class St1mDaySim extends EmaStDaySim {
   atPrice(price) {
     const p = this.pos;
     if (!p) return;
-    if (!p.booked && (price - p.entry) * LOTSIZE * p.lots >= BOOK_AT - EPS) {
+    if (!p.booked && (price - p.entry) * this.mk.lotSize * p.lots >= this.bookMoney(p.lots) - EPS) {
       this.bookHalf(price);
       if (!this.pos) return;
     }
     const r = this.rules;
-    const run = this.realized + (price - this.pos.entry) * LOTSIZE * this.pos.left;
+    const run = this.realized + (price - this.pos.entry) * this.mk.lotSize * this.pos.left;
     if (r.dayMaxLoss !== null && run <= r.dayMaxLoss + EPS) {
       this.close(this.pos.left, price, `Day MTM ${run.toFixed(0)} hit the day SL ${r.dayMaxLoss}`, "DAY_SL");
       this.stopDay("DAY MTM SL", run);
@@ -248,7 +258,7 @@ class St1mDaySim extends EmaStDaySim {
         this.close(this.pos.left, this.turnExitPrice(this.pos.side, this.pos.strike), `Supertrend (${ST_PERIOD}, ${ST_FACTOR}) turned ${dir === 1 ? "bearish" : "bullish"}: exit of ${full}`, "SUPERTREND");
       }
     }
-    if (this.dayStoppedBy || this.pos || this.now >= TRADE_END) return;
+    if (this.dayStoppedBy || this.pos || this.now >= this.mk.tradeEnd) return;
     if (dir === null || e5[i] === undefined) return;
 
     const first = this.entries === 0;
@@ -274,6 +284,9 @@ class St1mDaySim extends EmaStDaySim {
 
 export async function runNiftySupertrendEmaBuying1minBacktest(input) {
   const rules = st1mRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const ladder = mk.lots === null ? LOT_LADDER : [mk.lots, round(mk.lots * 2, 2)];
 
   const assemble = (run) => {
     for (const d of run.days.filter((x) => x.status === "ok")) {
@@ -286,7 +299,7 @@ export async function runNiftySupertrendEmaBuying1minBacktest(input) {
       if (input.slim) delete d.emaCandles;
     }
 
-    const sum = summarize(run.days, LOT_LADDER.join(" / "));
+    const sum = summarize(run.days, ladder.join(" / "), mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -299,10 +312,10 @@ export async function runNiftySupertrendEmaBuying1minBacktest(input) {
         const net = (a) => inr(a.reduce((s, t) => s + t.pnl, 0));
         const entries = new Set(trades.map((t) => `${t.entryNo}|${t.entryTime}|${t.side}|${t.strike}`)).size;
         const parts = [`${by("SUPERTREND").length} closed by the Supertrend turning (net ${net(by("SUPERTREND"))})`];
-        if (by("PARTIAL_TARGET").length) parts.push(`${by("PARTIAL_TARGET").length} half-bookings at Rs ${BOOK_AT} (net ${net(by("PARTIAL_TARGET"))})`);
+        if (by("PARTIAL_TARGET").length) parts.push(`${by("PARTIAL_TARGET").length} half-bookings (net ${net(by("PARTIAL_TARGET"))})`);
         if (by("DAY_TARGET").length) parts.push(`${by("DAY_TARGET").length} by the day target (net ${net(by("DAY_TARGET"))})`);
         if (by("DAY_SL").length) parts.push(`${by("DAY_SL").length} by the day SL (net ${net(by("DAY_SL"))})`);
-        parts.push(`${by("FORCE").length} squared off at ${TRADE_END} (net ${net(by("FORCE"))})`);
+        parts.push(`${by("FORCE").length} squared off at ${mk.tradeEnd} (net ${net(by("FORCE"))})`);
         analysis.push(`${entries} entries, ${trades.length} exit rows (a half-booked entry has two): ${parts.join(", ")}.`);
         const ce = trades.filter((t) => t.side === "CE");
         const pe = trades.filter((t) => t.side === "PE");
@@ -317,18 +330,21 @@ export async function runNiftySupertrendEmaBuying1minBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOT_LADDER.join(" / "),
-        indicator: `EMA ${FAST}, EMA ${SLOW} and Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on NIFTY ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
+        lotSize: mk.lotSize,
+        lots: ladder.join(" / "),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        indicator: `EMA ${FAST}, EMA ${SLOW} and Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
         candleMinutes: rules.timeframe,
-        strike: `${ITM_POINTS} points in the money from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
+        strike: mk.gold ? "not used (gold has no strikes)" : `${ITM_POINTS} points in the money from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
         entry:
-          "first entry: close beyond the 09:16 reference line (first 1-min close) + Supertrend and EMA order on the same side; later entries: Supertrend direction and EMA order agree",
-        exit: `Rs ${BOOK_AT} trade profit books half the lots, the rest ride until the Supertrend turns against the trade; before Rs ${BOOK_AT} a turn exits everything`,
-        lotLadder: `lots alternate over the entries of the day: ${LOT_LADDER.join(", ")}, ${LOT_LADDER.join(", ")} ...`,
+          `first entry: close beyond the ${mk.select} reference line (first 1-min close) + Supertrend and EMA order on the same side; later entries: Supertrend direction and EMA order agree`,
+        exit: mk.gold
+          ? `${round(BOOK_PTS, 1)} points of trade profit books half the lots, the rest ride until the Supertrend turns against the trade; before that a turn exits everything`
+          : `Rs ${BOOK_AT} trade profit books half the lots, the rest ride until the Supertrend turns against the trade; before Rs ${BOOK_AT} a turn exits everything`,
+        lotLadder: `lots alternate over the entries of the day: ${ladder.join(", ")}, ${ladder.join(", ")} ...`,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

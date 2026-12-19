@@ -22,8 +22,9 @@
  *     no entries from 15:14
  */
 
-import { round, minutesBetween, LOTSIZE, TRADE_END, BacktestError } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { round, minutesBetween, BacktestError } from "./backtest.service.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { indexChart, indexMarkers, optionTradeCharts } from "./charts.js";
 
 // =========================
@@ -96,16 +97,16 @@ export function emaSeries(closes, n) {
   return out;
 }
 
-/** candles of one day's 1-min index bars, aligned to 09:15 */
-export function buildCandles(bars, tf) {
+/** candles of one day's 1-min index bars, aligned to the day's open (09:15 for NIFTY, the window start for gold) */
+export function buildCandles(bars, tf, open = "09:15", last = "15:29") {
   const out = [];
-  for (const hhmm of minutesBetween("09:15", "15:29")) {
+  for (const hhmm of minutesBetween(open, last)) {
     const b = bars[hhmm];
     if (!b) continue;
-    const k = Math.floor((toMin(hhmm) - toMin("09:15")) / tf);
+    const k = Math.floor((toMin(hhmm) - toMin(open)) / tf);
     let c = out[out.length - 1];
     if (!c || c.k !== k) {
-      c = { k, start: toHHMM(toMin("09:15") + k * tf), end: toHHMM(toMin("09:15") + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
+      c = { k, start: toHHMM(toMin(open) + k * tf), end: toHHMM(toMin(open) + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
       out.push(c);
     } else {
       c.high = Math.max(c.high, b[1]);
@@ -124,9 +125,13 @@ export class EmaDaySim {
   static needsPrev = false;
   static needsIndex = true;
   static indexHistoryDays = 4;
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
 
   constructor(day, todayData, prevData, index, ctx) {
     this.day = day;
+    this.mk = ctx?.market || NIFTY_MARKET;
+    this.lots = this.mk.lots ?? LOTS;
+    this.name = this.mk.gold ? "Gold" : "NIFTY";
     this.data = todayData;
     this.index = index || {};
     this.history = ctx?.history || [];
@@ -170,13 +175,13 @@ export class EmaDaySim {
       dayStoppedBy: this.dayStoppedBy,
       charts: [
         indexChart({
-          title: `NIFTY ${tf}-min · EMA 5 / EMA 10${hasSt ? " / Supertrend" : ""}`,
+          title: `${this.name} ${tf}-min · EMA 5 / EMA 10${hasSt ? " / Supertrend" : ""}`,
           tf,
           rows,
           lines,
           markers: [...info, ...indexMarkers(this.trades)],
         }),
-        ...optionTradeCharts(this.data, this.trades, tf),
+        ...optionTradeCharts(this.data, this.trades, tf, this.mk),
       ],
     };
   }
@@ -191,7 +196,8 @@ export class EmaDaySim {
     const side = setup.side === "BUY" ? "CE" : "PE";
     const atm = Math.round(candle.close / STRIKE_STEP) * STRIKE_STEP;
     const n = this.rules.strikeOffset;
-    const strike = side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP;
+    // gold has no strikes: the one price series of the side answers to any strike
+    const strike = this.mk.gold ? this.data[side].keys().next().value : side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP;
     const bar = this.optionBar(side, strike, this.now);
     if (!bar) {
       this.log("SKIP", `${side} ${strike} has no option price at ${this.now}, entry skipped`, { side, strike });
@@ -210,15 +216,16 @@ export class EmaDaySim {
 
   exit(price, reason, kind) {
     const p = this.pos;
-    const pnl = (price - p.entry) * LOTSIZE * LOTS;
+    const cost = spreadCost(this.mk, this.lots); // the broker's spread, once per trade (0 when off)
+    const pnl = (price - p.entry) * this.mk.lotSize * this.lots - cost;
     this.legs[p.side].pnl += pnl;
     this.realized += pnl;
     this.trades.push({
       side: p.side,
       strike: p.strike,
       strikeType: strikeLabel(this.rules.strikeOffset),
-      lot: LOTS,
-      quantity: LOTSIZE * LOTS,
+      lot: this.lots,
+      quantity: this.mk.lotSize * this.lots,
       entryTime: p.entryTime,
       entryPrice: round(p.entry),
       exitTime: this.now,
@@ -233,6 +240,7 @@ export class EmaDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - p.entry),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(this.legs[p.side].pnl),
       dayPnlAfter: round(this.realized),
@@ -245,7 +253,7 @@ export class EmaDaySim {
 
   checkDayLimits(price) {
     const p = this.pos;
-    const run = this.realized + (price - p.entry) * LOTSIZE * LOTS;
+    const run = this.realized + (price - p.entry) * this.mk.lotSize * this.lots;
     const r = this.rules;
     if (r.dayMaxLoss !== null && run <= r.dayMaxLoss + EPS) {
       this.exit(price, `Day MTM ${run.toFixed(0)} hit the day SL ${r.dayMaxLoss}`, "DAY_SL");
@@ -267,7 +275,7 @@ export class EmaDaySim {
   walkBar(bar) {
     const [o, h, l, c] = bar;
     const r = this.rules;
-    const qty = LOTSIZE * LOTS;
+    const qty = this.mk.lotSize * this.lots;
     const p = this.pos;
     const lossAt = r.dayMaxLoss === null ? null : p.entry + (r.dayMaxLoss - this.realized) / qty;
     const profitAt = r.dayTarget === null ? null : p.entry + (r.dayTarget - this.realized) / qty;
@@ -347,7 +355,7 @@ export class EmaDaySim {
       const touched = c.low <= e5[i] && e5[i] <= c.high; // EMA 5 lies inside the candle's range
       if (touched) {
         row.setup = "retest";
-        if (this.now >= TRADE_END) return;
+        if (this.now >= this.mk.tradeEnd) return;
         const setup = s;
         this.setup = null;
         this.enter(setup, c, e5[i]);
@@ -356,11 +364,11 @@ export class EmaDaySim {
   }
 
   run() {
-    if (!Object.keys(this.index).length) return "no NIFTY index data for this day";
+    if (!Object.keys(this.index).length) return `no ${this.name} index data for this day`;
     const tf = this.rules.timeframe;
 
-    const histCandles = this.history.flatMap((d) => buildCandles(d.bars, tf));
-    const todayCandles = buildCandles(this.index, tf);
+    const histCandles = this.history.flatMap((d) => buildCandles(d.bars, tf, this.mk.open, this.mk.dataEnd));
+    const todayCandles = buildCandles(this.index, tf, this.mk.open, this.mk.dataEnd);
     const all = [...histCandles, ...todayCandles];
     const closes = all.map((c) => c.close);
     const e5 = emaSeries(closes, FAST);
@@ -369,7 +377,7 @@ export class EmaDaySim {
     if (this.prepare) this.prepare(all, base); // subclasses: extra indicators over the same candles
     this.warmup = { historyDays: this.history.length, historyCandles: base };
     if (base < 3 * SLOW) {
-      this.now = "09:15";
+      this.now = this.mk.open;
       this.log("WARN", `only ${base} candles of history before today, the EMAs start with a short warm-up (the first candles can differ from a chart)`);
     }
 
@@ -381,15 +389,15 @@ export class EmaDaySim {
     }));
     if (this.decorateRows) this.decorateRows(this.candleRows, base);
 
-    for (const hhmm of minutesBetween("09:15", "15:29")) {
+    for (const hhmm of minutesBetween(this.mk.open, this.mk.dataEnd)) {
       this.now = hhmm;
 
-      if (hhmm >= TRADE_END) {
+      if (hhmm >= this.mk.tradeEnd) {
         if (this.pos) {
           const bar = this.optionBar(this.pos.side, this.pos.strike, hhmm);
-          this.exit(bar ? bar[0] : this.ltp, `Day close ${TRADE_END}`, "FORCE");
+          this.exit(bar ? bar[0] : this.ltp, `Day close ${this.mk.tradeEnd}`, "FORCE");
         }
-        if (!this.closeReason) this.closeReason = `TIME EXIT ${TRADE_END}`;
+        if (!this.closeReason) this.closeReason = `TIME EXIT ${this.mk.tradeEnd}`;
         break;
       }
 
@@ -403,7 +411,7 @@ export class EmaDaySim {
       }
       if (this.dayStoppedBy) break;
     }
-    if (!this.closeReason) this.closeReason = `TIME EXIT ${TRADE_END}`;
+    if (!this.closeReason) this.closeReason = `TIME EXIT ${this.mk.tradeEnd}`;
     return null;
   }
 }
@@ -414,6 +422,8 @@ export class EmaDaySim {
 
 export async function runNiftyEmaCrossoverRetestBacktest(input) {
   const rules = emaRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
 
   const assemble = (run) => {
     for (const d of run.days.filter((x) => x.status === "ok")) {
@@ -423,7 +433,7 @@ export async function runNiftyEmaCrossoverRetestBacktest(input) {
       if (input.slim) delete d.emaCandles; // range runs: the day dropdowns do not show candles
     }
 
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, mk.lots ?? LOTS, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -438,7 +448,7 @@ export async function runNiftyEmaCrossoverRetestBacktest(input) {
         const parts = [`${rv.length} closed by the reverse crossover (net ${net(rv)}, ${rv.filter((t) => t.pnl > 0).length} of them in profit)`];
         if (by("DAY_TARGET").length) parts.push(`${by("DAY_TARGET").length} by the day target (net ${net(by("DAY_TARGET"))})`);
         if (by("DAY_SL").length) parts.push(`${by("DAY_SL").length} by the day SL (net ${net(by("DAY_SL"))})`);
-        parts.push(`${by("FORCE").length} squared off at ${TRADE_END} (net ${net(by("FORCE"))})`);
+        parts.push(`${by("FORCE").length} squared off at ${mk.tradeEnd} (net ${net(by("FORCE"))})`);
         analysis.push(`${trades.length} trades: ${parts.join(", ")}. Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         const buy = trades.filter((t) => t.signalType === "BUY");
         const sell = trades.filter((t) => t.signalType === "SELL");
@@ -453,16 +463,17 @@ export async function runNiftyEmaCrossoverRetestBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        indicator: `EMA ${FAST} and EMA ${SLOW} of the close on NIFTY ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
+        lotSize: mk.lotSize,
+        lots: mk.lots ?? LOTS,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        indicator: `EMA ${FAST} and EMA ${SLOW} of the close on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
         candleMinutes: rules.timeframe,
-        strike: `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
+        strike: mk.gold ? "not used (gold has no strikes)" : `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
         entry: `EMA${FAST} crossover -> a later candle closes beyond EMA${SLOW} -> a later candle retests EMA${FAST} (EMA 5 inside the candle range) -> entry at the next tick`,
         exit: "reverse crossover of EMA 5 and EMA 10 (stop loss and target are the same), read on the candle close",
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

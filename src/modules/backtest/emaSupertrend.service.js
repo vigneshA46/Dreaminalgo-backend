@@ -21,8 +21,9 @@
  *   - optional day MTM target / day MTM SL (realised + open P&L), strike ATM / ITM1..ITM4, square off 15:14
  */
 
-import { round, TRADE_END, LOTSIZE } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { round } from "./backtest.service.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money } from "./market.js";
 import { EmaDaySim, emaRules, validateEmaOptions } from "./emaRetest.service.js";
 import { newSt, stStep } from "./supertrend.js";
 
@@ -147,7 +148,7 @@ export class EmaStDaySim extends EmaDaySim {
     if (i > s.confirmIdx) {
       if (this.retestHit(buy, c, e5[i], i)) {
         row.setup = this.retestLabel;
-        if (this.pos || this.now >= TRADE_END) return; // no second trade while one is open
+        if (this.pos || this.now >= this.mk.tradeEnd) return; // no second trade while one is open
         this.setup = null;
         this.enter(s, c, e5[i]);
       }
@@ -173,6 +174,8 @@ export const runNiftyEmaSupertrendBacktest = (input) =>
 /** shared by the Supertrend strategies: day loop, report, analysis */
 export async function runEmaStFamily(input, cfg) {
   const rules = emaRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
 
   const assemble = (run) => {
     for (const d of run.days.filter((x) => x.status === "ok")) {
@@ -182,7 +185,7 @@ export async function runEmaStFamily(input, cfg) {
       if (input.slim) delete d.emaCandles;
     }
 
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, mk.lots ?? LOTS, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -197,7 +200,7 @@ export async function runEmaStFamily(input, cfg) {
         const parts = [`${st.length} closed by the Supertrend turning (net ${net(st)}, ${st.filter((t) => t.pnl > 0).length} of them in profit)`];
         if (by("DAY_TARGET").length) parts.push(`${by("DAY_TARGET").length} by the day target (net ${net(by("DAY_TARGET"))})`);
         if (by("DAY_SL").length) parts.push(`${by("DAY_SL").length} by the day SL (net ${net(by("DAY_SL"))})`);
-        parts.push(`${by("FORCE").length} squared off at ${TRADE_END} (net ${net(by("FORCE"))})`);
+        parts.push(`${by("FORCE").length} squared off at ${mk.tradeEnd} (net ${net(by("FORCE"))})`);
         analysis.push(`${trades.length} trades: ${parts.join(", ")}. Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         const buy = trades.filter((t) => t.signalType === "BUY");
         const sell = trades.filter((t) => t.signalType === "SELL");
@@ -212,16 +215,17 @@ export async function runEmaStFamily(input, cfg) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        indicator: `EMA ${FAST}, EMA ${SLOW} and Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on NIFTY ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
+        lotSize: mk.lotSize,
+        lots: mk.lots ?? LOTS,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        indicator: `EMA ${FAST}, EMA ${SLOW} and Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
         candleMinutes: rules.timeframe,
-        strike: `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STEP}), nearest weekly expiry`,
+        strike: mk.gold ? "not used (gold has no strikes)" : `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STEP}), nearest weekly expiry`,
         entry: cfg.entry(rules),
         exit: cfg.exit,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,
