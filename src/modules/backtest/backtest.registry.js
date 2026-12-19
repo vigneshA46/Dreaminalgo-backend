@@ -9,6 +9,7 @@ import { runRangeTracingBacktest } from "./rangeTracing.service.js";
 import { runSupertrendStrategyBacktest } from "./supertrendStrategy.service.js";
 import { runHeikinAshiBacktest } from "./heikinAshi.service.js";
 import { runMultiIndicatorHoldingBacktest } from "./multiIndicatorHolding.service.js";
+import { runGannLevelsBacktest } from "./gannLevels.service.js";
 import { runReversalLevelsBacktest } from "./reversalStrategy.service.js";
 import { runNiftyOptionPivotBufferBacktest } from "./pivotBuffer.service.js";
 import { runNiftyOptionPivotFixedTargetBacktest } from "./pivotFixedTarget.service.js";
@@ -32,6 +33,13 @@ import { runNiftyRsiEmaCrossoverBacktest } from "./rsiEmaCrossover.service.js";
 import { runNiftyRangeLinesSellingBacktest } from "./rangeLinesSelling.service.js";
 
 export const BACKTEST_STRATEGIES = {
+  nifty_gann_levels_strategy: {
+    title: "Gann_levels_strategy",
+    description:
+      "Gann lines from the day's first price (GANN BULLISH = open + 0.01%, GANN BEARISH = open - 0.154%). Option based: at 09:16 the CE and PE strikes are picked and a candle of the option closing above its own bullish line buys it. " +
+      "Index based: a NIFTY candle closing above the bullish line buys a CE, below the bearish line buys a PE. Candle timeframe, strike, trade target / SL in option points, day MTM target / SL, max trades per day. Square off 15:14.",
+    run: runGannLevelsBacktest,
+  },
   multi_indicator_holding_strategy: {
     title: "multi_indicator_holding_strategy",
     description:
@@ -71,7 +79,7 @@ export const BACKTEST_STRATEGIES = {
       "Index mode: a break above the NIFTY range buys a CE, below buys a PE (strike chosen at entry). Candle-close and / or tick-with-buffer entry, close / tick SL, " +
       "re-arm, lots with +N after M stops (or targets), per-trade SL and target (fixed or recover loss), trailing (points / money / Heikin Ashi), EMA / VWAP confirmation, " +
       "no-entry time ranges, no-trade weekdays, day MTM target / SL. Also: normal or Heikin Ashi candles (or no range, colour entry only), 1 or 2 candle confirmation, Supertrend / RSI / Hull MA / EMA confirmation, " +
-      "previous-candle trailing with a buffer, colour change exit (or as the Heikin Ashi stop loss), per-side trade limit and trade start / square-off time.",
+      "previous-candle trailing with a buffer, colour change exit (or as the Heikin Ashi stop loss), per-side trade limit, trade start / square-off time and an optional stop for tick entries (a tick N points beyond the line or a candle close beyond it).",
     run: runRangeTracingBacktest,
   },
   pivot_option_buying_cum: {
