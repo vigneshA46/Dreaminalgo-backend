@@ -279,3 +279,33 @@ export async function forexDaily(symbol, { from, to }) {
   if (rows.length > MAX_DAILY) throw bad(`Pick a range of at most ${MAX_DAILY} days`);
   return { symbol: cfg.key, label: cfg.label, candles: rows };
 }
+
+/** the stored 1-minute bars of one UTC day as { "HH:MM": [open, high, low, close, ticks] } ({} when the day has none) */
+export async function forexDayBars(symbol, date) {
+  const cfg = cfgOf(symbol);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw bad("date must be YYYY-MM-DD");
+  const list = await months(cfg.key);
+  if (!list.includes(date.slice(0, 7))) return {};
+  const cols = await loadMonth(cfg.key, date.slice(0, 7));
+  if (!cols?.n) return {};
+  const from = Date.parse(`${date}T00:00:00Z`);
+  const i0 = lowerBound(cols.t, cols.n, from);
+  const i1 = lowerBound(cols.t, cols.n, from + DAY_MS);
+  const out = {};
+  for (let i = i0; i < i1; i++) {
+    const hhmm = new Date(cols.t[i]).toISOString().slice(11, 16);
+    out[hhmm] = [cols.o[i], cols.h[i], cols.l[i], cols.c[i], cols.k[i]];
+  }
+  return out;
+}
+
+/** first and last stored day: { from, to } as YYYY-MM-DD */
+export async function forexRange(symbol) {
+  const cfg = cfgOf(symbol);
+  const list = await months(cfg.key);
+  if (!list.length) return { from: null, to: null };
+  const first = await loadMonth(cfg.key, list[0]);
+  const last = await loadMonth(cfg.key, list.at(-1));
+  if (!first?.n || !last?.n) return { from: null, to: null };
+  return { from: isoDay(first.t[0]), to: isoDay(last.t[last.n - 1]) };
+}

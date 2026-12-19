@@ -23,16 +23,16 @@ const toMin = (hhmm) => {
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 const r2 = (x) => (x === null || x === undefined || Number.isNaN(x) ? null : Math.round(x * 100) / 100);
 
-/** 1-min bars { hhmm: [o,h,l,c] } -> candles of tf minutes aligned to 09:15 */
+/** 1-min bars { hhmm: [o,h,l,c] } -> candles of tf minutes aligned to `from` (09:15 for NIFTY, the window start for gold) */
 export function aggregateBars(bars, tf, from = "09:15", to = "15:29") {
   const out = [];
   for (const hhmm of minutesBetween(from, to)) {
     const b = bars?.[hhmm];
     if (!b) continue;
-    const k = Math.floor((toMin(hhmm) - toMin("09:15")) / tf);
+    const k = Math.floor((toMin(hhmm) - toMin(from)) / tf);
     let c = out[out.length - 1];
     if (!c || c.k !== k) {
-      c = { k, time: toHHMM(toMin("09:15") + k * tf), end: toHHMM(toMin("09:15") + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
+      c = { k, time: toHHMM(toMin(from) + k * tf), end: toHHMM(toMin(from) + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
       out.push(c);
     } else {
       c.high = Math.max(c.high, b[1]);
@@ -68,7 +68,7 @@ export function optionMarkers(trades) {
 }
 
 /** one chart per traded contract (side + strike), candles of tf minutes, entries / exits on it */
-export function optionTradeCharts(data, trades, tf) {
+export function optionTradeCharts(data, trades, tf, mk) {
   const seen = new Map();
   for (const t of trades) {
     const k = `${t.side}-${t.strike}`;
@@ -82,10 +82,10 @@ export function optionTradeCharts(data, trades, tf) {
     if (!bars) continue;
     charts.push({
       id: `opt-${k}`,
-      title: `${side} ${strike} · ${tf}-min`,
-      subtitle: "traded option",
+      title: mk?.gold ? `${side === "CE" ? "Gold (buy side)" : "Gold mirrored (sell side)"} · ${tf}-min` : `${side} ${strike} · ${tf}-min`,
+      subtitle: mk?.gold ? "traded price" : "traded option",
       tf,
-      candles: aggregateBars(bars, tf),
+      candles: aggregateBars(bars, tf, mk?.open, mk?.dataEnd),
       lines: [],
       levels: [],
       markers: optionMarkers(list),

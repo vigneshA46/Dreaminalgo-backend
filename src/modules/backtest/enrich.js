@@ -15,7 +15,7 @@
  * whole of its entry and exit minutes, then are clamped so they never sit inside the realised result.
  */
 
-const LOT = 65;
+let LOT = 65;
 const STEP = 50;
 
 const toMin = (t) => {
@@ -24,8 +24,8 @@ const toMin = (t) => {
 };
 const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 const r2 = (x) => Math.round(x * 100) / 100;
-const OPEN = 9 * 60 + 15;
-const LAST = 15 * 60 + 29;
+let OPEN = 9 * 60 + 15;
+let LAST = 15 * 60 + 29;
 
 /** the value of the bar map at a minute, or the latest earlier one (null before the first bar) */
 const closeAt = (bars, min) => {
@@ -36,8 +36,12 @@ const closeAt = (bars, min) => {
   return null;
 };
 
-export function enrichDay(out, options) {
+export function enrichDay(out, options, mk) {
   try {
+    // the clock and contract of the market (gold: its trading window); the default is NIFTY
+    LOT = mk?.lotSize || 65;
+    OPEN = toMin(mk?.open || "09:15");
+    LAST = toMin(mk?.dataEnd || "15:29");
     if (!options || options.holiday) return;
     const spot = options.spot || {};
     const spotAt = (min) => {
@@ -111,7 +115,7 @@ export function enrichDay(out, options) {
     }
 
     // ----- the day: NIFTY and the running P&L -----
-    const sp = Object.keys(spot).filter((k) => k >= "09:15" && k <= "15:29").sort().map((k) => Number(spot[k])).filter(Number.isFinite);
+    const sp = Object.keys(spot).filter((k) => k >= hhmm(OPEN) && k <= hhmm(LAST)).sort().map((k) => Number(spot[k])).filter(Number.isFinite);
     if (sp.length) out.mkt = { o: r2(sp[0]), h: r2(Math.max(...sp)), l: r2(Math.min(...sp)), c: r2(sp[sp.length - 1]) };
 
     if (marks.length) {

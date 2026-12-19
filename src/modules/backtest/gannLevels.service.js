@@ -17,15 +17,15 @@
  * The Black-Scholes premium, expiry and ticker parts of the indicator are not used: the option prices come from the data.
  */
 
-import { round, minutesBetween, LOTSIZE, TRADE_END, BacktestError } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { round, minutesBetween, BacktestError } from "./backtest.service.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
+import { runDays, summarize } from "./backtestRunner.js";
 import { aggregateBars, indexChart, indexMarkers, optionMarkers, optionTradeCharts, cleanCandles } from "./charts.js";
 import { parseDayLimits, limitHit, limitLevels, limitParams } from "./dayLimits.js";
 import { parseStrike, strikeLabel } from "./firstCandleLine.service.js";
 
 const TF_MINUTES = [1, 3, 5, 15];
 const STRIKE_STEP = 50;
-const SELECT_TIME = "09:15";
 const LOTS = 1;
 const BULL_PCT = 0.0001; // 0.01% above the open
 const BEAR_PCT = 0.00154; // 0.154% below the open
@@ -34,7 +34,7 @@ const toMin = (hhmm) => {
   const [h, m] = hhmm.split(":").map(Number);
   return h * 60 + m;
 };
-const bucketOf = (hhmm, tf) => Math.floor((toMin(hhmm) - toMin("09:15")) / tf);
+const bucketOf = (hhmm, tf, open) => Math.floor((toMin(hhmm) - toMin(open)) / tf);
 const r2 = (x) => Math.round((x + Number.EPSILON) * 100) / 100;
 
 export const GANN_DEFAULTS = {
@@ -104,10 +104,16 @@ export const validateGannOptions = (options) => {
 class GannDaySim {
   static needsIndex = true;
   static needsPrev = false;
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
 
   constructor(day, todayData, prevData, indexBars, ctx) {
     this.day = day;
+    this.mk = ctx?.market || NIFTY_MARKET;
     this.rules = gannRules(ctx?.options);
+    this.rules.lotSize = this.mk.lotSize; // day limits in money use the contract size
+    if (this.mk.gold) this.rules.strikeMode = "offset"; // gold has no strikes: the one series answers to any
+    this.lots = this.mk.lots ?? LOTS;
+    this.name = this.mk.gold ? "Gold" : "NIFTY";
     this.data = todayData;
     this.index = indexBars || {};
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
@@ -127,7 +133,7 @@ class GannDaySim {
   initLeg(name) {
     return {
       name, strike: null, strikesUsed: [], levels: null, firstLevels: null, bars: null, track: { bucket: null, candle: null },
-      pnl: 0, pts: 0, ltp: 0, lot: LOTS, position: false, entryPrice: null, entryTime: null, entryReason: null,
+      pnl: 0, pts: 0, ltp: 0, lot: this.lots, position: false, entryPrice: null, entryTime: null, entryReason: null,
       targetPrice: null, slPrice: null, entryLevel: null,
       armed: true, // a candle close beyond the line is allowed to enter (after an exit: needs a close back behind the line first)
       tradingDisabled: false,
@@ -154,38 +160,39 @@ class GannDaySim {
   }
 
   strikeFor(side, spot) {
+    if (this.mk.gold) return this.data[side].keys().next().value; // the one series
     const n = this.rules.strikeOffset;
     const atm = Math.round(spot / STRIKE_STEP) * STRIKE_STEP;
     return side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP; // ITM: CE below ATM, PE above
   }
 
   select() {
-    let spot = this.index?.[SELECT_TIME]?.[3];
+    let spot = this.index?.[this.mk.open]?.[3];
     if (!spot) {
-      spot = this.data.spot?.[SELECT_TIME];
-      if (spot) this.log("WARN", `NIFTY index ${SELECT_TIME} candle missing, ATM taken from the options feed spot`);
+      spot = this.data.spot?.[this.mk.open];
+      if (spot) this.log("WARN", `${this.name} index ${this.mk.open} candle missing, ATM taken from the options feed spot`);
     }
     if (this.rules.mode === "index") {
-      const open = this.index?.[SELECT_TIME]?.[0];
-      if (!open) return `no NIFTY ${SELECT_TIME} candle to draw the Gann lines from`;
+      const open = this.index?.[this.mk.open]?.[0];
+      if (!open) return `no ${this.name} ${this.mk.open} candle to draw the Gann lines from`;
       this.lines = gannLines(open);
-      this.log("SELECT", `NIFTY open ${this.lines.base} | GANN BULLISH ${this.lines.bullish} | GANN BEARISH ${this.lines.bearish}`, { levels: this.lines });
+      this.log("SELECT", `${this.name} open ${this.lines.base} | GANN BULLISH ${this.lines.bullish} | GANN BEARISH ${this.lines.bearish}`, { levels: this.lines });
       return null;
     }
-    if (!spot) return `no NIFTY price at ${SELECT_TIME} to pick the ATM strike`;
+    if (!spot) return `no ${this.name} price at ${this.mk.open} to pick the ATM strike`;
     this.spotAtSelect = round(spot);
     this.atm = Math.round(spot / STRIKE_STEP) * STRIKE_STEP;
     for (const side of ["CE", "PE"]) {
       const leg = this.legs[side];
-      const strike = this.rules.strikeMode === "ltp" ? this.pickByLtp(side, SELECT_TIME, 3) : this.strikeFor(side, spot);
-      if (strike === null) return `no ${side} strike with a premium ${this.rules.ltpMode === "nearest" ? "near" : this.rules.ltpMode} ${this.rules.ltpValue} at ${SELECT_TIME}`;
+      const strike = this.rules.strikeMode === "ltp" ? this.pickByLtp(side, this.mk.open, 3) : this.strikeFor(side, spot);
+      if (strike === null) return `no ${side} strike with a premium ${this.rules.ltpMode === "nearest" ? "near" : this.rules.ltpMode} ${this.rules.ltpValue} at ${this.mk.open}`;
       const bars = this.data[side].get(strike);
       if (!bars) return `no ${side} ${strike} data today`;
-      if (!bars[SELECT_TIME]) return `no ${side} ${strike} candle at ${SELECT_TIME}, the open is unknown`;
+      if (!bars[this.mk.open]) return `no ${side} ${strike} candle at ${this.mk.open}, the open is unknown`;
       leg.strike = strike;
       leg.strikesUsed.push(strike);
       leg.bars = bars;
-      leg.levels = gannLines(bars[SELECT_TIME][0]);
+      leg.levels = gannLines(bars[this.mk.open][0]);
       leg.firstLevels = [["GANN BULLISH", leg.levels.bullish], ["GANN BEARISH", leg.levels.bearish]];
       this.log("SELECT", `${side} ${strike} | open ${leg.levels.base} | GANN BULLISH ${leg.levels.bullish} | GANN BEARISH ${leg.levels.bearish}`, { side, strike, levels: leg.levels });
     }
@@ -216,7 +223,8 @@ class GannDaySim {
   }
 
   exit(leg, price, reason, kind) {
-    const pnl = (price - leg.entryPrice) * LOTSIZE * leg.lot;
+    const cost = spreadCost(this.mk, leg.lot); // the broker's spread, charged once per trade (0 when off)
+    const pnl = (price - leg.entryPrice) * this.mk.lotSize * leg.lot - cost;
     leg.pnl += pnl;
     leg.pts += price - leg.entryPrice;
     const bearish = this.rules.mode === "index" && leg.name === "PE";
@@ -224,7 +232,7 @@ class GannDaySim {
       side: leg.name,
       strike: leg.strike,
       lot: leg.lot,
-      quantity: leg.lot * LOTSIZE,
+      quantity: leg.lot * this.mk.lotSize,
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -238,6 +246,7 @@ class GannDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - leg.entryPrice),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(leg.pnl),
     });
@@ -264,7 +273,7 @@ class GannDaySim {
   /** feeds one candle track; returns the candle that just completed (the first bar of a new slot) or null */
   feed(track, hhmm, bar) {
     const [o, h, l, c] = bar;
-    const bucket = bucketOf(hhmm, this.rules.timeframe);
+    const bucket = bucketOf(hhmm, this.rules.timeframe, this.mk.open);
     if (track.bucket !== bucket) {
       const closed = track.candle;
       track.bucket = bucket;
@@ -282,7 +291,7 @@ class GannDaySim {
     const { bullish } = leg.levels;
     const c = candle.close;
     if (c <= bullish) leg.armed = true;
-    if (leg.position || !leg.armed || leg.tradingDisabled || this.dayClosed || this.now >= TRADE_END) return;
+    if (leg.position || !leg.armed || leg.tradingDisabled || this.dayClosed || this.now >= this.mk.tradeEnd) return;
     if (!(c > bullish)) return;
     const bar = leg.bars?.[this.now];
     if (!bar) return;
@@ -295,7 +304,7 @@ class GannDaySim {
     const c = candle.close;
     this.legs.CE.armed = this.legs.CE.armed || c <= bullish;
     this.legs.PE.armed = this.legs.PE.armed || c >= bearish;
-    if (this.dayClosed || this.now >= TRADE_END || Object.values(this.legs).some((l) => l.position)) return;
+    if (this.dayClosed || this.now >= this.mk.tradeEnd || Object.values(this.legs).some((l) => l.position)) return;
     const side = c > bullish && this.legs.CE.armed ? "CE" : c < bearish && this.legs.PE.armed ? "PE" : null;
     if (!side) return;
     const leg = this.legs[side];
@@ -307,7 +316,7 @@ class GannDaySim {
       return;
     }
     const line = side === "CE" ? bullish : bearish;
-    const why = `NIFTY ${this.rules.timeframe}-min close ${round(c)} ${side === "CE" ? ">" : "<"} GANN ${side === "CE" ? "BULLISH" : "BEARISH"} ${line}`;
+    const why = `${this.name} ${this.rules.timeframe}-min close ${round(c)} ${side === "CE" ? ">" : "<"} GANN ${side === "CE" ? "BULLISH" : "BEARISH"} ${line}`;
     leg.strike = strike;
     leg.bars = bars;
     if (this.open(leg, bar[0], why, line)) leg.strikesUsed.push(strike);
@@ -358,8 +367,8 @@ class GannDaySim {
 
   runPosition(leg, hhmm) {
     const bar = leg.bars?.[hhmm];
-    if (hhmm >= TRADE_END) {
-      if (!this.dayClosed) this.exit(leg, bar ? bar[0] : leg.ltp, "TIME EXIT 15:14", "FORCE");
+    if (hhmm >= this.mk.tradeEnd) {
+      if (!this.dayClosed) this.exit(leg, bar ? bar[0] : leg.ltp, `TIME EXIT ${this.mk.tradeEnd}`, "FORCE");
       leg.tradingDisabled = true;
       return;
     }
@@ -372,11 +381,11 @@ class GannDaySim {
   }
 
   run() {
-    this.now = "09:16";
+    this.now = this.mk.select;
     const err = this.select();
     if (err) return err;
 
-    for (const hhmm of minutesBetween("09:15", "15:29")) {
+    for (const hhmm of minutesBetween(this.mk.open, this.mk.dataEnd)) {
       this.now = hhmm;
       if (this.rules.mode === "index") {
         const ib = this.index[hhmm];
@@ -391,18 +400,18 @@ class GannDaySim {
           if (!bar) continue;
           const closed = this.feed(leg.track, hhmm, bar);
           if (closed) this.onOptionCandle(leg, closed);
-          if (hhmm === SELECT_TIME) leg.ltp = bar[3];
+          if (hhmm === this.mk.open) leg.ltp = bar[3];
         }
       }
       for (const side of ["CE", "PE"]) {
         const leg = this.legs[side];
         if (leg.position) this.runPosition(leg, hhmm);
-        else if (hhmm >= TRADE_END) leg.tradingDisabled = true;
+        else if (hhmm >= this.mk.tradeEnd) leg.tradingDisabled = true;
         if (this.dayClosed) break;
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll("TIME EXIT 15:14", "FORCE");
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`, "FORCE");
     return null;
   }
 
@@ -417,17 +426,17 @@ class GannDaySim {
       levels = { index: L };
       charts.push(
         indexChart({
-          title: `NIFTY ${tf}-min · Gann lines`,
-          subtitle: "green = GANN BULLISH (a close above buys a CE), red = GANN BEARISH (a close below buys a PE); the trades are options",
+          title: `${this.name} ${tf}-min · Gann lines`,
+          subtitle: this.mk.gold ? "green = GANN BULLISH (a close above buys gold), red = GANN BEARISH (a close below sells gold)" : "green = GANN BULLISH (a close above buys a CE), red = GANN BEARISH (a close below buys a PE); the trades are options",
           tf,
-          rows: aggregateBars(this.index, tf),
+          rows: aggregateBars(this.index, tf, this.mk.open, this.mk.dataEnd),
           levels: [
             { name: `GANN BULLISH ${L.bullish}`, value: L.bullish, color: "#2f9e44" },
             { name: `GANN BEARISH ${L.bearish}`, value: L.bearish, color: "#e03131" },
           ],
           markers: indexMarkers(this.trades),
         }),
-        ...optionTradeCharts(this.data, this.trades, tf)
+        ...optionTradeCharts(this.data, this.trades, tf, this.mk)
       );
     } else {
       levels = { CE: this.legs.CE.levels, PE: this.legs.PE.levels };
@@ -437,10 +446,10 @@ class GannDaySim {
         const L = leg.levels;
         charts.push({
           id: `${side}-gann`,
-          title: `${side} ${leg.strike} · ${tf}-min · Gann lines`,
+          title: this.mk.gold ? `${side === "CE" ? "Gold (buy side)" : "Gold mirrored (sell side)"} · ${tf}-min · Gann lines` : `${side} ${leg.strike} · ${tf}-min · Gann lines`,
           subtitle: "green = GANN BULLISH (a candle closing above it buys), red dashed = GANN BEARISH (reference only)",
           tf,
-          candles: cleanCandles(aggregateBars(leg.bars, tf)),
+          candles: cleanCandles(aggregateBars(leg.bars, tf, this.mk.open, this.mk.dataEnd)),
           lines: [],
           levels: [
             { name: `GANN BULLISH ${L.bullish}`, value: L.bullish, color: "#2f9e44" },
@@ -450,7 +459,7 @@ class GannDaySim {
         });
       }
     }
-    return { atmStrike: this.atm, strikes: { CE: this.legs.CE.strike, PE: this.legs.PE.strike }, niftyAtSelect: this.spotAtSelect, levels, charts };
+    return this.mk.gold ? { levels, charts } : { atmStrike: this.atm, strikes: { CE: this.legs.CE.strike, PE: this.legs.PE.strike }, niftyAtSelect: this.spotAtSelect, levels, charts };
   }
 }
 
@@ -461,13 +470,15 @@ class GannDaySim {
 export async function runGannLevelsBacktest(input) {
   const rules = gannRules(input.options);
 
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
   const assemble = (run) => {
     const ok = run.days.filter((d) => d.status === "ok");
     for (const d of ok) {
       d.targetExits = d.trades.filter((t) => t.exitType === "TARGET").length;
       d.slExits = d.trades.filter((t) => t.exitType === "SL").length;
     }
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, mk.lots ?? LOTS, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -482,7 +493,7 @@ export async function runGannLevelsBacktest(input) {
       if (trades.length) {
         const by = (k) => trades.filter((t) => t.exitType === k);
         const net = (a) => inr(a.reduce((x, t) => x + t.pnl, 0));
-        analysis.push(`${trades.length} trades: ${by("TARGET").length} hit the target (net ${net(by("TARGET"))}), ${by("SL").length} hit the stop loss (net ${net(by("SL"))}), ${by("FORCE").length} squared off at ${TRADE_END} (net ${net(by("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+        analysis.push(`${trades.length} trades: ${by("TARGET").length} hit the target (net ${net(by("TARGET"))}), ${by("SL").length} hit the stop loss (net ${net(by("SL"))}), ${by("FORCE").length} squared off at ${mk.tradeEnd} (net ${net(by("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         if (rules.dayTarget !== null || rules.daySl !== null) {
           analysis.push(`Day limits (${rules.limitUnit}): ${summary.dayLimits.target} day(s) ended on the day target (net ${net(by("DAY_TARGET"))}), ${summary.dayLimits.loss} on the day SL (net ${net(by("DAY_SL"))}).`);
         }
@@ -495,21 +506,22 @@ export async function runGannLevelsBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        mode: rules.mode === "index" ? "index based: NIFTY candles decide, options are traded" : "option based: each option on its own chart",
+        lotSize: mk.lotSize,
+        lots: mk.lots ?? LOTS,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        mode: mk.gold ? (rules.mode === "index" ? "index based: gold candles decide, the trade is gold (BUY above / SELL below)" : "price based: each side (BUY gold, SELL = mirrored gold) on its own chart") : rules.mode === "index" ? "index based: NIFTY candles decide, options are traded" : "option based: each option on its own chart",
         candleMinutes: rules.timeframe,
-        lines: `GANN BULLISH = first price of the day x 1.0001, GANN BEARISH = first price x (1 - 0.00154), from the ${rules.mode === "index" ? "NIFTY" : "option's"} 09:15 open`,
-        entry: rules.mode === "index" ? `a ${rules.timeframe}-min NIFTY close above GANN BULLISH buys a CE, below GANN BEARISH buys a PE (one position at a time)` : `a ${rules.timeframe}-min close of the option above its GANN BULLISH buys it`,
-        strike: rules.strikeMode === "ltp"
+        lines: `GANN BULLISH = first price of the day x 1.0001, GANN BEARISH = first price x (1 - 0.00154), from the ${rules.mode === "index" ? (mk.gold ? "gold" : "NIFTY") : mk.gold ? "side's" : "option's"} ${mk.open} open`,
+        entry: rules.mode === "index" ? (mk.gold ? `a ${rules.timeframe}-min gold close above GANN BULLISH buys, below GANN BEARISH sells (one position at a time)` : `a ${rules.timeframe}-min NIFTY close above GANN BULLISH buys a CE, below GANN BEARISH buys a PE (one position at a time)`) : `a ${rules.timeframe}-min close of the option above its GANN BULLISH buys it`,
+        strike: mk.gold ? "not used (gold has no strikes)" : rules.strikeMode === "ltp"
           ? `strike whose premium is ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}, ${rules.mode === "index" ? "picked at the entry" : "fixed all day"}`
-          : `${strikeLabel(rules.strikeOffset)}, ${rules.mode === "index" ? "picked at the entry from the NIFTY candle close" : `from the NIFTY ${SELECT_TIME} 1-min close, fixed all day`}`,
-        tradeTarget: rules.tradeTarget === null ? "off" : `${rules.tradeTarget} option points`,
-        tradeSl: rules.tradeSl === null ? "off" : `${rules.tradeSl} option points`,
+          : `${strikeLabel(rules.strikeOffset)}, ${rules.mode === "index" ? "picked at the entry from the NIFTY candle close" : `from the NIFTY ${mk.open} 1-min close, fixed all day`}`,
+        tradeTarget: rules.tradeTarget === null ? "off" : `${rules.tradeTarget} ${mk.gold ? "price points" : "option points"}`,
+        tradeSl: rules.tradeSl === null ? "off" : `${rules.tradeSl} ${mk.gold ? "price points" : "option points"}`,
         maxTrades: rules.maxTrades === null ? "no limit" : rules.maxTrades,
         rearm: "after an exit, a candle must close back at or below the bullish line (at or above the bearish line) first",
         ...limitParams(rules),
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

@@ -39,6 +39,7 @@ export const BACKTEST_STRATEGIES = {
       "Gann lines from the day's first price (GANN BULLISH = open + 0.01%, GANN BEARISH = open - 0.154%). Option based: at 09:16 the CE and PE strikes are picked and a candle of the option closing above its own bullish line buys it. " +
       "Index based: a NIFTY candle closing above the bullish line buys a CE, below the bearish line buys a PE. Candle timeframe, strike, trade target / SL in option points, day MTM target / SL, max trades per day. Square off 15:14.",
     run: runGannLevelsBacktest,
+    markets: ["nifty", "xauusd"],
   },
   multi_indicator_holding_strategy: {
     title: "multi_indicator_holding_strategy",

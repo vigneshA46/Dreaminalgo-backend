@@ -163,7 +163,8 @@ export const myStrategiesService = async (userId) => {
      ORDER BY s.created_at, s.key`,
     [userId]
   );
-  return rows.filter((r) => BACKTEST_STRATEGIES[r.key]);
+  // markets = where the strategy can run (the Backtest page filters its list by the market the user picked)
+  return rows.filter((r) => BACKTEST_STRATEGIES[r.key]).map((r) => ({ ...r, markets: BACKTEST_STRATEGIES[r.key].markets || ["nifty"] }));
 };
 
 /** the user's rights on one (active) strategy: { can_run, can_read, can_write, can_cloudflare } or null */

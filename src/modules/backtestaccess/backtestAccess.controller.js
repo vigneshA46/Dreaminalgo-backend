@@ -23,6 +23,7 @@ import { validateRangeLinesOptions } from "../backtest/rangeLinesSelling.service
 import { startJob, getJob, cancelJob, stashResult, getSaveSource, getJobCharts } from "../backtest/backtestJobs.js";
 import { saveRun, readSaved } from "./backtestSaved.service.js";
 import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "../backtest/cloudflareData.js";
+import { assertMarketAllowed, assertForexRange } from "../backtest/market.js";
 
 const fail = (res, err) => {
   const status = err instanceof BacktestError ? err.status : 500;
@@ -175,14 +176,17 @@ export const runMyBacktest = async (req, res) => {
     if (useCf && !access.can_cloudflare) {
       return res.status(403).json({ success: false, message: "You don't have access to the Cloudflare data" });
     }
-    const creds = useCf ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
+    const gold = !!req.body?.market && String(req.body.market).toLowerCase() !== "nifty"; // gold: stored data, needs the forex flag instead
+    const creds = useCf || gold ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
     // users run one day at a time here (ranges go through startMyBacktestJob); same date checks as the admin API
-    const input = validateBacktestInput({ ...creds, fromDate: date, toDate: date, includeEvents: true, options: req.body?.options });
-    if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
+    const input = validateBacktestInput({ ...creds, fromDate: date, toDate: date, includeEvents: true, options: req.body?.options, market: req.body?.market, marketSettings: req.body?.marketSettings });
+    await assertMarketAllowed(input, key, req, BACKTEST_STRATEGIES);
+    if (input.mk.gold) await assertForexRange(input);
+    else if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
     const result = await strategy.run(input);
 
     // runs on the Cloudflare data are never stored: no run log row, no save token (see also saveMyBacktest)
-    if (!useCf) {
+    if (!useCf && !input.mk.gold) {
       await service.logRunService({
         userId, key, date,
         status: result.success ? "ok" : "failed",
@@ -193,7 +197,7 @@ export const runMyBacktest = async (req, res) => {
     }
 
     // writers can save what they just ran: the server keeps its own copy and hands out a token
-    const saveToken = !useCf && result.success && access.can_write ? stashResult({ owner: `user:${userId}`, key, result, options: req.body?.options ?? null }) : undefined;
+    const saveToken = !useCf && !input.mk.gold && result.success && access.can_write ? stashResult({ owner: `user:${userId}`, key, result, options: req.body?.options ?? null }) : undefined;
     res.status(result.success ? 200 : 502).json(
       result.success ? { ...result, ...(saveToken ? { saveToken } : {}) } : { ...result, message: "Backtest failed for this day — see errors / logs" }
     );
@@ -209,7 +213,7 @@ export const runMyBacktest = async (req, res) => {
       status = 503;
       message = "Backtest data access is temporarily unavailable. Please try again later.";
     }
-    if (req.body?.dataSource !== "cloudflare") {
+    if (req.body?.dataSource !== "cloudflare" && !req.body?.market) {
       await service.logRunService({
         userId, key, date,
         status: "error", error: err.message, durationSec: (Date.now() - started) / 1000,
@@ -254,12 +258,15 @@ export const startMyBacktestJob = async (req, res) => {
     if (useCf && !access.can_cloudflare) {
       return res.status(403).json({ success: false, message: "You don't have access to the Cloudflare data" });
     }
-    const creds = useCf ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
-    const input = validateBacktestInput({ ...creds, fromDate: date, toDate, includeEvents: false, options: req.body?.options });
+    const gold = !!req.body?.market && String(req.body.market).toLowerCase() !== "nifty";
+    const creds = useCf || gold ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
+    const input = validateBacktestInput({ ...creds, fromDate: date, toDate, includeEvents: false, options: req.body?.options, market: req.body?.market, marketSettings: req.body?.marketSettings });
     RANGE_VALIDATORS[key](input.options);
-    if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
+    await assertMarketAllowed(input, key, req, BACKTEST_STRATEGIES);
+    if (input.mk.gold) await assertForexRange(input);
+    else if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
     const jobId = startJob({ owner: `user:${userId}`, key, input, run: strategy.run });
-    if (!useCf) await service.logRunService({ userId, key, date, status: "ok", trades: 0 }).catch(() => {});
+    if (!useCf && !input.mk.gold) await service.logRunService({ userId, key, date, status: "ok", trades: 0 }).catch(() => {});
     res.status(202).json({ success: true, jobId });
   } catch (err) {
     let status = err instanceof BacktestError ? err.status : 500;

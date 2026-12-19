@@ -8,7 +8,8 @@ const router = express.Router();
 // data from the Cloudflare copy needs no Dhan login, so it is only for a logged-in super admin here
 // (users go through /api/backtest-access with their own Cloudflare permission)
 router.use((req, res, next) => {
-  if (req.method !== "POST" || req.body?.dataSource !== "cloudflare") return next();
+  const gold = !!req.body?.market && String(req.body.market).toLowerCase() !== "nifty"; // other markets use the stored data too
+  if (req.method !== "POST" || (req.body?.dataSource !== "cloudflare" && !gold)) return next();
   authenticate(req, res, (err) => (err ? next(err) : authorize("superadmin")(req, res, next)));
 });
 router.get("/cloudflare-range", authenticate, authorize("superadmin"), cloudflareRangeHandler);

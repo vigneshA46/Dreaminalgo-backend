@@ -21,6 +21,7 @@ import {
   prevTradingDay,
 } from "./backtest.service.js";
 import { optionTradeCharts } from "./charts.js";
+import { NIFTY_MARKET, money } from "./market.js";
 
 function legReport(leg) {
   return {
@@ -60,6 +61,9 @@ export function validateSkipWeekdays(options) {
 
 export async function runDays(input, SimClass, label, hooks = {}) {
   const started = Date.now();
+  const mk = input.mk || NIFTY_MARKET;
+  // a strategy takes part in a market once it reads its clock and contract from ctx.market (SimClass.gold = true)
+  if (mk.gold && !SimClass.gold) throw new BacktestError("This strategy is not available on gold yet", 400, [`${label} cannot run on ${mk.label} yet`]);
   const log = new RunLog();
   const dh = createData(input, log);
 
@@ -79,7 +83,8 @@ export async function runDays(input, SimClass, label, hooks = {}) {
       meta: {
         apiCalls: dh.calls,
         durationSec: round((Date.now() - started) / 1000, 1),
-        dataSource: input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/rollingoption (expired options, 1-min, ATM±10)",
+        ...(mk.gold ? { market: mk.key, currency: mk.currency } : {}),
+        dataSource: mk.gold ? "Dukascopy XAUUSD 1-min bars (mid price) from Cloudflare R2" : input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/rollingoption (expired options, 1-min, ATM±10)",
       },
     };
   };
@@ -194,7 +199,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
 
     let sim;
     try {
-      sim = new SimClass(day, today, prev, index, { history, daily, futures, prev2, shared, options: input.options });
+      sim = new SimClass(day, today, prev, index, { history, daily, futures, prev2, shared, options: input.options, market: mk });
       const err = sim.run();
       if (err) {
         days.push({ ...rec, status: "skipped", message: err });
@@ -223,6 +228,7 @@ export async function runDays(input, SimClass, label, hooks = {}) {
       ...rec,
       status: "ok",
       expiryDay: isExpiryDay(today),
+      ...(mk.gold ? { market: mk.key } : {}),
       ce,
       pe,
       dayPnl,
@@ -235,12 +241,12 @@ export async function runDays(input, SimClass, label, hooks = {}) {
     };
     // strategy-specific per-day fields (levels, ATM ...)
     if (sim.dayExtras) Object.assign(out, sim.dayExtras());
-    enrichDay(out, today); // per-trade best / worst / after-exit detail and the day's market + running P&L, for the analysis
+    enrichDay(out, today, mk); // per-trade best / worst / after-exit detail and the day's market + running P&L, for the analysis
     // charts of the day: from the strategy, or the traded options with their entries / exits. Handed to a
     // background job's store, or sent with a single-day result; never stored in the database
     let charts = out.charts;
     delete out.charts;
-    if (!charts) charts = optionTradeCharts(today, sim.trades, 1);
+    if (!charts) charts = optionTradeCharts(today, sim.trades, 1, mk);
     if (input.collectCharts) input.collectCharts(day, charts);
     else if (input.includeEvents) out.charts = charts;
     if (input.includeEvents) out.events = sim.events;
@@ -254,7 +260,8 @@ export async function runDays(input, SimClass, label, hooks = {}) {
 export const inr = (x) => `${x < 0 ? "-" : ""}₹${Math.abs(Math.round(x)).toLocaleString("en-IN")}`;
 
 /** Common stats + the analysis lines every strategy shares. */
-export function summarize(days, lots) {
+export function summarize(days, lots, mk = NIFTY_MARKET) {
+  const inr = (x) => money(x, mk);
   const ok = days.filter((d) => d.status === "ok");
   if (!ok.length) return null;
 
@@ -338,8 +345,10 @@ export function summarize(days, lots) {
     tail.push(`Best pivot to trade from: ${bk} (${bv.trades} trades, ${inr(bv.pnl)}); worst: ${wk} (${wv.trades} trades, ${inr(wv.pnl)}).`);
   }
   if (expiryDays.length) tail.push(`Expiry days: ${expiryDays.length} day(s), net ${inr(summary.expiryDaysPnl)}.`);
-  tail.push("P&L is gross: no brokerage, taxes or slippage. Fills come from 1-min bars " +
-    "(O-L-H-C / O-H-L-C path), so treat it as an estimate, not tick-exact.");
+  tail.push((mk.gold
+    ? `P&L is in USD${mk.spread > 0 ? ` after a spread of ${mk.spread} points per trade` : " before any spread, commission or swap"}. Prices are the mid of bid and ask. `
+    : "P&L is gross: no brokerage, taxes or slippage. ") +
+    "Fills come from 1-min bars (O-L-H-C / O-H-L-C path), so treat it as an estimate, not tick-exact.");
 
   return { summary, trades, head, tail };
 }

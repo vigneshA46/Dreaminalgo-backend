@@ -23,6 +23,14 @@ import * as multiIndicatorService from "./multiIndicatorHolding.service.js";
 import * as gannService from "./gannLevels.service.js";
 import { startJob, getJob, cancelJob, getJobCharts } from "./backtestJobs.js";
 import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "./cloudflareData.js";
+import { assertMarketAllowed, assertForexRange } from "./market.js";
+import { BACKTEST_STRATEGIES } from "./backtest.registry.js";
+
+/** the date check of a run: NIFTY data from Cloudflare, or the stored gold bars */
+const assertDataRange = async (input) => {
+  if (input.mk?.gold) return assertForexRange(input);
+  if (input.dataSource === "cloudflare") await assertCloudflareRange(input.fromDate, input.toDate);
+};
 import { withAnalytics } from "./analytics.js";
 
 // GET /api/backtest/cloudflare-range -> { from, to } the dates the Cloudflare data covers
@@ -39,7 +47,8 @@ const runBacktest = (runner) => async (req, res) => {
   let input;
   try {
     input = backtestService.validateBacktestInput(req.body);
-    if (input.dataSource === "cloudflare") await assertCloudflareRange(input.fromDate, input.toDate);
+    await assertMarketAllowed(input, req.path.split("/").filter(Boolean)[0], req, BACKTEST_STRATEGIES);
+    await assertDataRange(input);
   } catch (err) {
     return res.status(err.status || 400).json({
       success: false,
@@ -162,9 +171,10 @@ const startRangeJob = (key) => async (req, res) => {
   try {
     const input = backtestService.validateBacktestInput(req.body);
     RANGE_JOBS[key].validate(input.options);
-    if (input.dataSource === "cloudflare") await assertCloudflareRange(input.fromDate, input.toDate);
+    await assertMarketAllowed(input, key, req, BACKTEST_STRATEGIES);
+    await assertDataRange(input);
     // the Dhan client id is the owner: one running range job per account (Cloudflare runs: one per admin)
-    const owner = input.dataSource === "cloudflare" ? `cloudflare:${req.user?.id ?? "admin"}` : `dhan:${input.clientId}`;
+    const owner = input.dataSource === "cloudflare" || input.mk?.gold ? `cloudflare:${req.user?.id ?? "admin"}` : `dhan:${input.clientId}`;
     const jobId = startJob({ owner, key, input, run: RANGE_JOBS[key].run });
     res.status(202).json({ success: true, jobId });
   } catch (err) {

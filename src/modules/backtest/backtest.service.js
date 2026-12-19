@@ -22,6 +22,8 @@
 
 import axios from "axios";
 import { CloudflareData } from "./cloudflareData.js";
+import { parseMarket } from "./market.js";
+import { ForexData } from "./forexBacktestData.js";
 
 // =========================
 // CONFIG (same as live)
@@ -332,7 +334,7 @@ class DhanData {
 }
 
 function isExpiryDay(dd) {
-  if (!dd || dd.holiday) return false;
+  if (!dd || dd.holiday || dd.market) return false; // gold has no expiry
   // spot and option prints are not perfectly aligned near the close -> take the
   // lowest time value seen 15:15-15:29 (expiry day ~0-10, any other day 60+)
   const both = [...dd.CE.keys()].filter((k) => dd.PE.has(k)).sort((a, b) => a - b);
@@ -943,7 +945,9 @@ export function validateBacktestInput(body) {
   const errors = [];
   const { clientId, accessToken, fromDate, toDate } = body || {};
   // data from the Cloudflare copy needs no Dhan login; its own date limits are checked by assertCloudflareRange
-  const cloudflare = body?.dataSource === "cloudflare";
+  const mk = parseMarket(body, errors);
+  // gold has its own stored data (no Dhan login, no NIFTY Cloudflare files)
+  const cloudflare = body?.dataSource === "cloudflare" || mk.gold;
 
   if (!cloudflare && (!clientId || (typeof clientId !== "string" && typeof clientId !== "number"))) errors.push("clientId is required");
   if (!cloudflare && (!accessToken || typeof accessToken !== "string")) errors.push("accessToken is required");
@@ -966,6 +970,8 @@ export function validateBacktestInput(body) {
     clientId: cloudflare ? "" : String(clientId).trim(),
     accessToken: cloudflare ? "" : accessToken.trim(),
     dataSource: cloudflare ? "cloudflare" : "dhan",
+    market: mk.key,
+    mk,
     fromDate,
     toDate,
     includeEvents: body.includeEvents === true,
@@ -980,6 +986,7 @@ export function validateBacktestInput(body) {
 
 /** the data source of a run: the Cloudflare copy of the data, or Dhan with the caller's login (same interface) */
 export function createData(input, log) {
+  if (input.mk?.gold) return new ForexData({ log, mk: input.mk });
   return input.dataSource === "cloudflare"
     ? new CloudflareData({ log })
     : new DhanData({ clientId: input.clientId, accessToken: input.accessToken, log });
