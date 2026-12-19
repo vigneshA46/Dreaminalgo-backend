@@ -21,9 +21,7 @@
 import {
   round,
   DaySim,
-  LOTSIZE,
   TRADE_START,
-  TRADE_END,
   TARGET_LTP,
   ROLL_LOWER,
   ROLL_UPPER,
@@ -31,7 +29,9 @@ import {
   PICK_MAX,
   TICK_EPS,
 } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { BacktestError } from "./backtest.service.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 
 // =========================
 // CONFIG
@@ -41,11 +41,33 @@ const BUFFER_PCT = 0.25;   // entry buffer above the armed pivot (share of the p
 const TARGET_PCT = 0.30;   // target above the entry price (share of the pivot gap)
 const LOTS = 1;
 
+/** gold: the two percentages are typed (NIFTY keeps 25 / 30); both are shares of the gap to the next pivot */
+export function bufferRules(options, mk = NIFTY_MARKET) {
+  if (!mk.gold) return { bufferPct: BUFFER_PCT, targetPct: TARGET_PCT };
+  const o = options && typeof options === "object" ? options : {};
+  const errors = [];
+  const pct = (v, label, def) => {
+    const n = v === undefined || v === null || v === "" ? def : Number(v);
+    if (!Number.isFinite(n) || n <= 0 || n > 500) errors.push(`options.${label} must be a number above 0 (percent of the gap to the next pivot)`);
+    return n / 100;
+  };
+  const r = { bufferPct: pct(o.bufferPct, "bufferPct", 25), targetPct: pct(o.targetPct, "targetPct", 30) };
+  if (errors.length) throw new BacktestError("Invalid options", 400, errors);
+  return r;
+}
+
 // =========================
 // ONE DAY SIMULATION
 // =========================
 
 class PivotBufferDaySim extends DaySim {
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
+
+  constructor(day, today, prev, index, ctx = {}) {
+    super(day, today, prev, index, ctx);
+    this.cfg = bufferRules(ctx.options, this.mk);
+  }
+
   initLeg(name) {
     return {
       ...super.initLeg(name),
@@ -75,7 +97,7 @@ class PivotBufferDaySim extends DaySim {
       next: next ? next[0] : null,
       nextValue: next ? next[1] : null,
       gap: gap === null ? null : round(gap, 2),
-      buffer: gap === null ? null : round(level[1] + BUFFER_PCT * gap, 2),
+      buffer: gap === null ? null : round(level[1] + this.cfg.bufferPct * gap, 2),
     };
     this.log(
       "ARM",
@@ -106,22 +128,24 @@ class PivotBufferDaySim extends DaySim {
     leg.entryTime = this.now;
     leg.entryArm = a;
     leg.entryPivot = [a.name, a.value];
-    leg.target = round(price + TARGET_PCT * a.gap, 2);
-    leg.entryReason = `Tick >= buffer ${a.buffer} (${a.name} ${a.value} + 25% of ${a.gap})`;
+    leg.target = round(price + this.cfg.targetPct * a.gap, 2);
+    leg.entryReason = `Tick >= buffer ${a.buffer} (${a.name} ${a.value} + ${round(this.cfg.bufferPct * 100, 2)}% of ${a.gap})`;
     this.log("ENTRY", `BUY ${leg.name} ${leg.strike} @ ${price.toFixed(2)} lot ${leg.lot} | target ${leg.target} | SL ${a.value}`, {
       side: leg.name, strike: leg.strike, price: round(price), lot: leg.lot, target: leg.target, sl: a.value,
     });
   }
 
   exitPosition(leg, price, reason, kind) {
-    const tradePnl = (price - leg.entryPrice) * LOTSIZE * leg.lot;
+    const qty = leg.lot * this.lotQty();
+    const cost = spreadCost(this.mk, qty / this.mk.lotSize);
+    const tradePnl = (price - leg.entryPrice) * qty - cost;
     const a = leg.entryArm;
     leg.pnl += tradePnl;
     this.trades.push({
       side: leg.name,
       strike: leg.strike,
       lot: leg.lot,
-      quantity: leg.lot * LOTSIZE,
+      quantity: qty,
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -136,6 +160,7 @@ class PivotBufferDaySim extends DaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - leg.entryPrice),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(tradePnl),
       sidePnlAfter: round(leg.pnl),
     });
@@ -158,7 +183,7 @@ class PivotBufferDaySim extends DaySim {
 
   checkTickExits(leg, ltp) {
     if (ltp >= leg.target - 1e-9) {
-      this.exitPosition(leg, ltp, `Tick ${ltp.toFixed(2)} >= target ${leg.target} (entry + 30% of ${leg.entryArm.gap})`, "TARGET");
+      this.exitPosition(leg, ltp, `Tick ${ltp.toFixed(2)} >= target ${leg.target} (entry + ${round(this.cfg.targetPct * 100, 2)}% of ${leg.entryArm.gap})`, "TARGET");
       return true;
     }
     const pivot = leg.entryArm;
@@ -183,8 +208,8 @@ class PivotBufferDaySim extends DaySim {
     leg.ltp = ltp;
 
     // ---- TIME EXIT ----
-    if (this.now >= TRADE_END) {
-      this.squareOffAll("TIME EXIT 15:14");
+    if (this.now >= this.mk.tradeEnd) {
+      this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
       return;
     }
 
@@ -207,7 +232,7 @@ class PivotBufferDaySim extends DaySim {
     leg.prevLtp = ltp;
 
     // ---- STRIKE CHANGE (only when flat: > 280 or < 170) ----
-    if (!leg.position && this.inTradeWindow()) {
+    if (!leg.position && !this.mk.gold && this.inTradeWindow()) {
       const trigger = DaySim.rollTrigger(ltp);
       if (trigger) this.startRoll(leg, trigger);
     }
@@ -219,8 +244,10 @@ class PivotBufferDaySim extends DaySim {
       lv.push(leg.target, leg.entryArm.value);
     } else {
       if (leg.armed?.buffer) lv.push(leg.armed.buffer);
-      lv.push(ROLL_UPPER + TICK_EPS);
-      lv.push(ROLL_LOWER - TICK_EPS);
+      if (!this.mk.gold) {
+        lv.push(ROLL_UPPER + TICK_EPS);
+        lv.push(ROLL_LOWER - TICK_EPS);
+      }
     }
     return lv;
   }
@@ -239,18 +266,23 @@ class PivotBufferDaySim extends DaySim {
 
 /** these strategies have no settings: the check only exists so the job / access routes can treat them like the others */
 export const validatePivotBufferOptions = () => {};
+/** gold: the typed percentages; NIFTY has none */
+export const validatePivotBufferGold = (options, mk) => { bufferRules(options, mk); };
 
 export async function runNiftyOptionPivotBufferBacktest(input) {
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const cfg = bufferRules(input.options, mk);
   const assemble = (run) => {
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, LOTS, mk);
 
     let analysis = ["No traded days in this range."];
     if (sum) {
       const { summary, trades, head, tail } = sum;
       analysis = [...head];
       if (trades.length) {
-        analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the target. Target is 30% of the pivot gap above entry ` +
-          `while the SL sits 25% of the gap below entry, so wins are slightly bigger than losses before any slippage ` +
+        analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the target. Target is ${round(cfg.targetPct * 100, 2)}% of the pivot gap above entry ` +
+          `while the SL sits ${round(cfg.bufferPct * 100, 2)}% of the gap below entry, so ${cfg.targetPct > cfg.bufferPct ? "wins are slightly bigger than losses" : "wins are not bigger than losses"} before any slippage ` +
           `(avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}).`);
       }
       analysis.push(...tail);
@@ -262,15 +294,15 @@ export async function runNiftyOptionPivotBufferBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
+        lotSize: mk.lotSize,
         lots: LOTS,
-        targetLtp: TARGET_LTP,
-        rollRange: [ROLL_LOWER, ROLL_UPPER],
-        pickRange: [PICK_MIN, PICK_MAX],
-        bufferPctOfGap: BUFFER_PCT * 100,
-        targetPctOfGap: TARGET_PCT * 100,
+        ...(mk.gold
+          ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `1 lot trade = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" }
+          : { targetLtp: TARGET_LTP, rollRange: [ROLL_LOWER, ROLL_UPPER], pickRange: [PICK_MIN, PICK_MAX] }),
+        bufferPctOfGap: cfg.bufferPct * 100,
+        targetPctOfGap: cfg.targetPct * 100,
         stopLoss: "tick back at the armed pivot",
-        tradeWindow: [TRADE_START, TRADE_END],
+        tradeWindow: mk.gold ? [mk.select, mk.tradeEnd] : [TRADE_START, mk.tradeEnd],
       },
       summary: sum?.summary || null,
       analysis,

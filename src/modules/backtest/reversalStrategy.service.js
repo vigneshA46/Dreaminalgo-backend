@@ -26,8 +26,9 @@
  * LOTS        start lot, +N after M stops (or targets), max lot
  */
 
-import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE, TRADE_START, TRADE_END, addDays, isWeekend } from "./backtest.service.js";
-import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
+import { BacktestError, round, minutesBetween, buildSummary, TRADE_START, addDays, isWeekend } from "./backtest.service.js";
+import { runDays, validateSkipWeekdays } from "./backtestRunner.js";
+import { NIFTY_MARKET, money } from "./market.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
@@ -247,7 +248,7 @@ async function buildLevelStore(input, dh, log) {
   const pivots = [];
   for (const tf of LEVEL_TFS) {
     if (!lv.useTf[tf]) continue;
-    const candles = dates.flatMap((d) => sessionCandles(loaded.get(d), tf, d));
+    const candles = dates.flatMap((d) => sessionCandles(loaded.get(d), tf, d, input.mk));
     pivots.push(...findPivots(candles, tf, { left: lv.pivotLeft, right: lv.pivotRight, source: lv.pivotSource, ...lv.swing[tf] }));
   }
   pivots.sort((a, b) => (a.availableAt < b.availableAt ? -1 : a.availableAt > b.availableAt ? 1 : 0));
@@ -298,16 +299,16 @@ class LevelsDaySim extends PivotBasedDaySim {
   // ---------- levels ----------
 
   setup() {
-    if (!Object.keys(this.index).length) return { error: "no NIFTY index data for this day" };
+    if (!Object.keys(this.index).length) return { error: `no ${this.mk.gold ? "gold" : "NIFTY"} index data for this day` };
     const r = this.rules;
     const lv = r.levels;
     const cutoff = addDays(this.day, -lv.lookbackMonths * 30);
-    this.pool = this.shared.pivots.filter((p) => p.date >= cutoff && p.availableAt <= `${this.day} 15:30` && (lv.levelKind === "all" || p.major));
+    this.pool = this.shared.pivots.filter((p) => p.date >= cutoff && p.availableAt <= `${this.day} ${this.mk.gold ? toHHMM(toMin(this.mk.dataEnd) + 1) : "15:30"}` && (lv.levelKind === "all" || p.major));
     // Supertrend of the entry timeframe (confirmation), warmed up on the previous days
     if (r.confirm.type === "supertrend") {
       const st = newSt();
-      for (const d of this.history) for (const c of buildCandles(d.bars, r.entryTf)) stStep(st, c, r.confirm.stPeriod, r.confirm.stFactor);
-      for (const c of buildCandles(this.index, r.entryTf)) {
+      for (const d of this.history) for (const c of buildCandles(d.bars, r.entryTf, this.mk.open, this.mk.dataEnd)) stStep(st, c, r.confirm.stPeriod, r.confirm.stFactor);
+      for (const c of buildCandles(this.index, r.entryTf, this.mk.open, this.mk.dataEnd)) {
         const x = stStep(st, c, r.confirm.stPeriod, r.confirm.stFactor);
         this.stBy.set(c.start, { dir: x.dir, value: x.value });
       }
@@ -317,7 +318,7 @@ class LevelsDaySim extends PivotBasedDaySim {
       leg.firstLevels = [];
       leg.skipFirstCandle = false;
     }
-    return { start: "09:15" };
+    return { start: this.mk.open };
   }
 
   /** merged levels from the pivots known at this minute (cached until a new pivot becomes known) */
@@ -358,14 +359,14 @@ class LevelsDaySim extends PivotBasedDaySim {
     const kPrev = leg.bucket ? leg.bucket.k : null;
     const out = super.feed(leg, bar);
     const [o, h, l, c] = bar;
-    const kx = Math.floor((toMin(this.now) - 555) / this.rules.exitTf);
+    const kx = Math.floor((toMin(this.now) - toMin(this.mk.open)) / this.rules.exitTf);
     const xb = leg.xb;
     let xc = null;
     if (xb && xb.k !== kx) xc = [xb.o, xb.h, xb.l, xb.c];
     leg.xb = xb && xb.k === kx ? { k: kx, o: xb.o, h: Math.max(xb.h, h), l: Math.min(xb.l, l), c } : { k: kx, o, h, l, c };
     if (out?.candle && kPrev !== null && this.sigAt !== this.now) {
       this.sigAt = this.now;
-      this.closedStart = toHHMM(555 + kPrev * this.rules.entryTf);
+      this.closedStart = toHHMM(toMin(this.mk.open) + kPrev * this.rules.entryTf);
       this.cur = this.stBy.get(this.closedStart) || null;
       this.onEntryCandle(out.candle);
     }
@@ -571,7 +572,7 @@ class LevelsDaySim extends PivotBasedDaySim {
         if (!leg.position && !leg.tradingDisabled && !this.dayClosed && this.canEnter(leg) && this.confirmOk(leg)) this.enterWith(leg, sig, opt, d.s, "CANDLE", d.s.why);
       }
     }
-    if (closed?.x && leg.position && !leg.tradingDisabled && !leg.rolling && this.now < TRADE_END) {
+    if (closed?.x && leg.position && !leg.tradingDisabled && !leg.rolling && this.now < this.mk.tradeEnd) {
       const [, , , xc] = closed.x;
       const px = opt ?? leg.ltp;
       if (this.rules.slType !== "tick" && !leg.trailOn && leg.stopLine !== null && leg.stopLine !== undefined) {
@@ -632,7 +633,7 @@ class LevelsDaySim extends PivotBasedDaySim {
   run() {
     const prep = this.setup();
     if (prep.error) return prep.error;
-    for (const hhmm of minutesBetween(prep.start, "15:29")) {
+    for (const hhmm of minutesBetween(prep.start, this.mk.dataEnd)) {
       this.now = hhmm;
       // the leg that holds the position goes first, so an exit on a candle close frees the entry of the other side
       const order = this.legs.PE.position && !this.legs.CE.position ? ["PE", "CE"] : ["CE", "PE"];
@@ -640,14 +641,14 @@ class LevelsDaySim extends PivotBasedDaySim {
         const leg = this.legs[side];
         const bar = this.index[hhmm];
         if (bar) this.runBar(leg, bar);
-        else if (hhmm >= TRADE_END) {
+        else if (hhmm >= this.mk.tradeEnd) {
           this.t = 0;
           this.onTick(leg, leg.sigLtp ?? leg.ltp, null);
         }
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll("TIME EXIT 15:14");
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
     return null;
   }
 
@@ -656,7 +657,7 @@ class LevelsDaySim extends PivotBasedDaySim {
     const closes = Object.values(this.index).map((b) => b[3]);
     const lo = closes.length ? Math.min(...closes) - 60 : 0;
     const hi = closes.length ? Math.max(...closes) + 60 : 0;
-    this.now = "15:29";
+    this.now = this.mk.dataEnd;
     const levels = this.clusters()
       .filter((c) => c.price >= lo && c.price <= hi)
       .map((c) => ({
@@ -665,7 +666,7 @@ class LevelsDaySim extends PivotBasedDaySim {
         color: c.tfs.length === 2 ? "#7048e8" : c.tfs[0] === "4H" ? "#212529" : "#1c7ed6",
         dash: c.majors ? undefined : "4 4",
       }));
-    const rows = aggregateBars(this.index, tf).map((c) => {
+    const rows = aggregateBars(this.index, tf, this.mk.open, this.mk.dataEnd).map((c) => {
       const s = this.stBy.get(c.time);
       return { ...c, supertrend: s && s.value !== null ? round(s.value, 3) : null, trend: s ? trendOf(s.dir) : null };
     });
@@ -676,7 +677,7 @@ class LevelsDaySim extends PivotBasedDaySim {
       levelsToday: this.clusters().filter((c) => c.price >= lo && c.price <= hi).map((c) => ({ price: c.price, tfs: c.tfs, pivots: c.pivots, majors: c.majors })),
       charts: [
         indexChart({
-          title: `NIFTY ${tf}-min · support / resistance levels (4H / 1H)`,
+          title: `${this.mk.gold ? "Gold" : "NIFTY"} ${tf}-min · support / resistance levels (4H / 1H)`,
           subtitle: "black = 4H, blue = 1H, purple = both; dashed = minor; entries and exits are the traded options",
           tf,
           rows,
@@ -684,7 +685,7 @@ class LevelsDaySim extends PivotBasedDaySim {
           levels,
           markers: indexMarkers(this.trades),
         }),
-        ...optionTradeCharts(this.data, this.trades, tf),
+        ...optionTradeCharts(this.data, this.trades, tf, this.mk),
       ],
     };
   }
@@ -697,9 +698,11 @@ class LevelsDaySim extends PivotBasedDaySim {
 export async function runReversalLevelsBacktest(input) {
   const rules = levelsRules(input.options);
   const lv = rules.levels;
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
 
   const assemble = (run) => {
-    const { summary, analysis } = buildSummary(run.days);
+    const { summary, analysis } = buildSummary(run.days, mk);
     const ok = run.days.filter((d) => d.status === "ok");
     for (const d of ok) {
       d.tickEntries = d.trades.filter((t) => t.entryType === "TICK").length;
@@ -726,7 +729,8 @@ export async function runReversalLevelsBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
+        lotSize: mk.lotSize,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         description: "support / resistance levels of the NIFTY index (4H / 1H swing pivots); bounce, breakout and retest trades are bought as CE / PE, the strike is chosen at the entry",
         levels: `${LEVEL_TFS.filter((t) => lv.useTf[t]).join(" + ")} pivots (${lv.pivotLeft} left / ${lv.pivotRight} right, ${lv.pivotSource}) of the last ${lv.lookbackMonths} month(s), ${lv.levelKind} only, merged within ${lv.mergePts} points, active within ±${lv.rangePts} points of the price` +
           `${lv.minPivots > 1 ? `, at least ${lv.minPivots} pivots` : ""}${lv.bothTfs ? ", seen on both timeframes" : ""}; 4H swing ${lv.swing["4H"].minSwing}/${lv.swing["4H"].major}, 1H swing ${lv.swing["1H"].minSwing}/${lv.swing["1H"].major}`,
@@ -741,8 +745,8 @@ export async function runReversalLevelsBacktest(input) {
         confirm: rules.confirm.type === "off" ? false : rules.confirm.type === "ema" ? `EMA ${rules.confirm.period}` : `Supertrend (${rules.confirm.stPeriod}, ${rules.confirm.stFactor})`,
         stopLoss: `${rules.slType === "both" ? "candle close (exit timeframe) and tick" : rules.slType === "close" ? "candle close (exit timeframe)" : "tick"} ${rules.stBuffer} points beyond the level`,
         indexTarget: rules.indexTarget.kind === "off" ? false : rules.indexTarget.kind === "level" ? `next level (at least ${rules.indexTarget.minDist} points away)` : `${rules.indexTarget.rr}R`,
-        tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : "₹"} from the entry` : false,
-        sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "₹"} per trade`,
+        tradeSl: rules.tradeSl ? `${rules.tradeSl.value} ${rules.tradeSl.unit === "points" ? "points" : mk.symbol} from the entry` : false,
+        sideTarget: rules.sideTarget === "none" ? "none" : `${rules.tradeTarget.kind === "recover" ? "recover loss + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : mk.symbol} per trade`,
         strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY at the entry` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
         reentryAfterSl: rules.reentrySl,
         reentryAfterTarget: rules.reentryTarget,
@@ -753,7 +757,7 @@ export async function runReversalLevelsBacktest(input) {
         trail: rules.trail.mode === "off" ? false : rules.trail.mode === "heikin" ? `Heikin Ashi ${rules.trail.haTf}-min` : `${rules.trail.mode}: start ${rules.trail.start}, step ${rules.trail.step}`,
         dayTarget: rules.dayTarget,
         dayMaxLoss: rules.dayMaxLoss,
-        tradeWindow: [TRADE_START, TRADE_END],
+        tradeWindow: mk.gold ? [mk.select, mk.tradeEnd] : [TRADE_START, mk.tradeEnd],
         noEntry: rules.noEntry.length ? rules.noEntry.map((r) => `${r.from}-${r.to}`).join(", ") : false,
         skipWeekdays: Array.isArray(input.options?.skipWeekdays) ? input.options.skipWeekdays : [],
       },

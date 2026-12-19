@@ -47,6 +47,7 @@ export const BACKTEST_STRATEGIES = {
       "Signals from the NIFTY chart, trades in options: an EMA 5 / 10 crossover, then the first candle close where EMA, MACD (12, 26, 9), Supertrend (10, 1.5) and RSI (50) all agree buys a CE (up) or a PE (down). " +
       "Exit when any one indicator turns opposite. Held over days (closed on expiry at the latest) or intraday; lots alternate 2 / 4 on every entry; optional max trades per day and no-entry weekdays.",
     run: runMultiIndicatorHoldingBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_heikin_ashi_option_buying: {
     title: "Heikin_ashi_strategy",
@@ -64,6 +65,7 @@ export const BACKTEST_STRATEGIES = {
       "Three modes (any combination): bounce (rejection wick at a level), breakout (candle close or tick through a level) and break and retest. Separate entry and exit timeframes, EMA / Supertrend confirmation, stop beyond the level, " +
       "target = next level or R multiple, per-trade SL / target, trailing, re-entry switches, max entries per level and per day, lots, strike chosen at entry, day MTM target / SL.",
     run: runReversalLevelsBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_supertrend_option_buying: {
     title: "Supertrend_strategy",
@@ -103,6 +105,7 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY CE + PE option buying, all tick based. Pivot touch arms it, entry at pivot + 25% of the gap to the next pivot, " +
       "target entry + 30% of the gap, SL back at the pivot. 1 lot.",
     run: runNiftyOptionPivotBufferBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_option_pivot_fixed_target: {
     title: "nifty_option_pivot_fixed_target",
@@ -110,6 +113,7 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY CE + PE option buying. Pivot touch arms it, entry on a candle close above the pivot or a tick at pivot + 8. " +
       "Fixed +10 point target, SL candle close below the pivot. 1 lot.",
     run: runNiftyOptionPivotFixedTargetBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_option_level_breakout: {
     title: "nifty_option_level_breakout",
@@ -139,6 +143,7 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY hourly High / Low touch strategy with your settings: 1 / 3 / 5-min candles, strike (default ITM2), day / cycle SL and profit, per-trade profit. " +
       "Exits on a candle close back through the entry line or when NIFTY touches the cycle's other line. A touch stays valid until an entry uses it; after a stop loss the same line stays armed, after a target a fresh touch is needed. No entry limit.",
     run: runNiftyHourlyRangeTouchCustomBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_futures_pivot_vwap_option_buying: {
     title: "nifty_futures_pivot_vwap_option_buying",
@@ -174,6 +179,7 @@ export const BACKTEST_STRATEGIES = {
       "Same as nifty_hourly_range_touch_custom, but each hour's range is its OPEN and CLOSE (upper = larger, lower = smaller) instead of High / Low. " +
       "Touch a line, candle close beyond it with line < avg < close → CE / PE; settings for timeframe, strike, day / cycle SL and profit, trade profit.",
     run: runNiftyHourlyOpenCloseTouchBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_bearish_breakout_option_buying: {
     title: "nifty_bearish_breakout_option_buying",

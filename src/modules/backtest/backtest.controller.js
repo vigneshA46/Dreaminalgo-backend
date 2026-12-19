@@ -140,8 +140,8 @@ export const niftySdFibBuyAboveSt = runBacktest(sdFibService.runNiftySdFibBuyAbo
 // strategies that can run a date range as a background job: runner + option check (400 before any job starts)
 const noOptions = () => {}; // strategies without settings: nothing to check
 const RANGE_JOBS = {
-  nifty_option_pivot_buffer: { run: pivotBufferService.runNiftyOptionPivotBufferBacktest, validate: noOptions },
-  nifty_option_pivot_fixed_target: { run: pivotFixedTargetService.runNiftyOptionPivotFixedTargetBacktest, validate: noOptions },
+  nifty_option_pivot_buffer: { run: pivotBufferService.runNiftyOptionPivotBufferBacktest, validate: pivotBufferService.validatePivotBufferGold },
+  nifty_option_pivot_fixed_target: { run: pivotFixedTargetService.runNiftyOptionPivotFixedTargetBacktest, validate: pivotFixedTargetService.validatePivotFixedTargetGold },
   nifty_hourly_range_touch: { run: hourlyRangeService.runNiftyHourlyRangeTouchBacktest, validate: noOptions },
   nifty_hourly_range_touch_1m: { run: hourlyRangeService.runNiftyHourlyRangeTouch1mBacktest, validate: noOptions },
   nifty_bearish_breakout_option_buying: { run: bearishBreakoutService.runNiftyBearishBreakoutOptionBuyingBacktest, validate: bearishBreakoutService.validateBearishBreakoutOptions },

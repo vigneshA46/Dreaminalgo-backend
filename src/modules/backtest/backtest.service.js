@@ -22,7 +22,7 @@
 
 import axios from "axios";
 import { CloudflareData } from "./cloudflareData.js";
-import { parseMarket, money } from "./market.js";
+import { parseMarket, money, NIFTY_MARKET, spreadCost } from "./market.js";
 import { ForexData } from "./forexBacktestData.js";
 
 // =========================
@@ -398,7 +398,8 @@ function calculatePivots(ohlc) {
 // =========================
 
 class DaySim {
-  constructor(day, todayData, prevData) {
+  constructor(day, todayData, prevData, index, ctx = {}) {
+    this.mk = ctx.market || NIFTY_MARKET;
     this.day = day;
     this.data = todayData;   // nearest expiry, today
     this.prev = prevData;    // SAME contracts, previous trading day
@@ -449,7 +450,23 @@ class DaySim {
     return rows.sort((a, b) => a[0] - b[0]);
   }
 
+  /** quantity of one lot; on gold also your lots (1 lot = 100 oz) */
+  lotQty() {
+    return this.mk.lotSize * (this.mk.gold ? this.mk.lots : 1);
+  }
+
+  /** time the day's selection and trading start (NIFTY 09:16 / 09:17; gold: one minute after your window start) */
+  get startTime() {
+    return this.mk.gold ? this.mk.select : TRADE_START;
+  }
+
   selectInitialStrike(side) {
+    if (this.mk.gold) {
+      // gold has one contract: the series itself, no premium to aim for
+      const strike = this.data[side].keys().next().value;
+      const b = strike === undefined ? null : this.data[side].get(strike)?.[this.mk.select];
+      return b && b[3] > 0 ? this.buildSelection(side, strike, b[3]) : null;
+    }
     const rows = this.chainRows(side, "09:16").sort((a, b) => Math.abs(a[1] - TARGET_LTP) - Math.abs(b[1] - TARGET_LTP));
     for (const [strike, ltp] of rows.slice(0, MAX_STRIKE_CANDIDATES)) {
       const sel = this.buildSelection(side, strike, ltp);
@@ -598,7 +615,7 @@ class DaySim {
   // ---------- strategy (mirrors live) ----------
 
   inTradeWindow() {
-    return TRADE_START <= this.now && this.now < TRADE_END;
+    return this.startTime <= this.now && this.now < this.mk.tradeEnd;
   }
 
   onCandleClose(leg, candle, ltp) {
@@ -686,8 +703,8 @@ class DaySim {
     leg.ltp = ltp;
 
     // ---- TIME EXIT ----
-    if (this.now >= TRADE_END) {
-      this.squareOffAll("TIME EXIT 15:14");
+    if (this.now >= this.mk.tradeEnd) {
+      this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
       return;
     }
 
@@ -713,7 +730,7 @@ class DaySim {
     leg.prevLtp = ltp;
 
     // ---- STRIKE CHANGE (only when flat: > 280 or < 170) ----
-    if (!leg.position && this.inTradeWindow()) {
+    if (!leg.position && !this.mk.gold && this.inTradeWindow()) {
       const trigger = DaySim.rollTrigger(ltp);
       if (trigger) this.startRoll(leg, trigger);
     }
@@ -802,26 +819,26 @@ class DaySim {
   // ---------- day ----------
 
   run() {
-    this.now = TRADE_START;
+    this.now = this.startTime;
     for (const side of ["CE", "PE"]) {
       const sel = this.selectInitialStrike(side);
-      if (!sel) return `no ${side} strike near ${TARGET_LTP} with previous-day data`;
+      if (!sel) return this.mk.gold ? `no ${side === "CE" ? "gold" : "mirrored gold"} price or previous-day data` : `no ${side} strike near ${TARGET_LTP} with previous-day data`;
       this.applyContract(this.legs[side], sel);
     }
 
-    for (const hhmm of minutesBetween(TRADE_START, "15:29")) {
+    for (const hhmm of minutesBetween(this.startTime, this.mk.dataEnd)) {
       this.now = hhmm;
       for (const side of ["CE", "PE"]) {
         const leg = this.legs[side];
         if (leg.pending) this.finishRoll(leg);
         const bar = this.data[side].get(leg.strike)?.[hhmm];
         if (bar) this.runBar(leg, bar);
-        else if (hhmm >= TRADE_END) this.onTick(leg, leg.ltp);
+        else if (hhmm >= this.mk.tradeEnd) this.onTick(leg, leg.ltp);
       }
       if (this.dayClosed) break;
     }
 
-    if (!this.dayClosed) this.squareOffAll("TIME EXIT 15:14");
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
     return null;
   }
 }

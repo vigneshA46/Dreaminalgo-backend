@@ -19,8 +19,9 @@
  * trade is marked priceEstimated.
  */
 
-import { round, minutesBetween, LOTSIZE, TRADE_END, BacktestError, isExpiryDay, addDays, isWeekend } from "./backtest.service.js";
-import { runDays, summarize, inr, parseSkipWeekdays } from "./backtestRunner.js";
+import { round, minutesBetween, BacktestError, isExpiryDay, addDays, isWeekend } from "./backtest.service.js";
+import { runDays, summarize, parseSkipWeekdays } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { indexChart, indexMarkers, optionTradeCharts } from "./charts.js";
 import { buildCandles, emaSeries } from "./emaRetest.service.js";
 import { rsiSeries } from "./rangeSeries.js";
@@ -103,11 +104,11 @@ export const validateMultiIndicatorOptions = (options) => {
 };
 
 /** index candles of the previous days + today with every indicator; each row only uses itself and the rows before it */
-export function indicatorRows(history, index, rules) {
+export function indicatorRows(history, index, rules, mk = NIFTY_MARKET) {
   const tf = rules.timeframe;
   const rows = [
-    ...history.flatMap((d) => buildCandles(d.bars, tf).map((c) => ({ ...c, today: false }))),
-    ...buildCandles(index || {}, tf).map((c) => ({ ...c, today: true })),
+    ...history.flatMap((d) => buildCandles(d.bars, tf, mk.open, mk.dataEnd).map((c) => ({ ...c, today: false }))),
+    ...buildCandles(index || {}, tf, mk.open, mk.dataEnd).map((c) => ({ ...c, today: true })),
   ];
   const closes = rows.map((r) => r.close);
   const fast = emaSeries(closes, rules.emaFast);
@@ -148,10 +149,13 @@ class MultiIndicatorDaySim {
   static needsIndex = true;
   static needsPrev = false;
   static indexHistoryDays = HISTORY_DAYS;
+  static gold = true; // reads its clock and contract from ctx.market; on gold every trade is closed the same day
 
   /** the open position travels from day to day here; finalDay = the last trading day of the range */
   static async prepareRun(input, dh) {
     let finalDay = input.toDate;
+    // gold carries nothing over a day, and asking for the last day first would fix the mirror's K to that day
+    if (input.mk?.gold) return { pos: null, lastDay: null, finalDay };
     for (let i = 0; i < 12 && finalDay > input.fromDate; i++) {
       if (!isWeekend(finalDay)) {
         try {
@@ -167,13 +171,15 @@ class MultiIndicatorDaySim {
 
   constructor(day, todayData, prevData, indexBars, ctx) {
     this.day = day;
+    this.mk = ctx?.market || NIFTY_MARKET;
     this.rules = mihRules(ctx?.options);
+    if (this.mk.gold) this.rules.holding = "intraday"; // the gold series changes its strike every day: nothing is carried
     this.data = todayData;
     this.index = indexBars || {};
     this.history = ctx?.history || [];
     this.shared = ctx.shared;
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
-    this.expiry = isExpiryDay(todayData);
+    this.expiry = this.mk.gold ? false : isExpiryDay(todayData);
     this.entries = 0;
     this.cross = null; // { side, time, used }
     this.pendingExit = null;
@@ -200,8 +206,9 @@ class MultiIndicatorDaySim {
   exit(price, reason, kind, estimated = false) {
     const p = this.shared.pos;
     const leg = this.legs[p.side];
-    const quantity = p.lot * LOTSIZE;
-    const pnl = (price - p.entryPrice) * quantity;
+    const quantity = p.lot * this.mk.lotSize * (this.mk.gold ? this.mk.lots : 1);
+    const cost = spreadCost(this.mk, quantity / this.mk.lotSize);
+    const pnl = (price - p.entryPrice) * quantity - cost;
     leg.pnl += pnl;
     leg.pts += price - p.entryPrice;
     this.trades.push({
@@ -222,6 +229,7 @@ class MultiIndicatorDaySim {
       daysHeld: p.days,
       ...(estimated ? { priceEstimated: true } : {}),
       points: round(price - p.entryPrice),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(leg.pnl),
     });
@@ -234,6 +242,7 @@ class MultiIndicatorDaySim {
   /** the strike for a new entry: offset from the ATM of the signal close, or by premium at the entry minute */
   pickStrike(side, spot, hhmm) {
     const { strikeMode, strikeOffset, ltpMode, ltpValue } = this.rules;
+    if (this.mk.gold) return this.data[side].keys().next().value ?? null;
     if (strikeMode === "offset") {
       const atm = Math.round(spot / STRIKE_STEP) * STRIKE_STEP;
       return side === "CE" ? atm - strikeOffset * STRIKE_STEP : atm + strikeOffset * STRIKE_STEP;
@@ -281,7 +290,7 @@ class MultiIndicatorDaySim {
     if (diff > 0 && before <= 0) this.cross = { side: "CE", time: row.start, used: false };
     else if (diff < 0 && before >= 0) this.cross = { side: "PE", time: row.start, used: false };
     if (this.pendingExit) this.fillExit(hhmm);
-    if (this.shared.pos || !this.cross || this.cross.used || hhmm >= TRADE_END) return;
+    if (this.shared.pos || !this.cross || this.cross.used || hhmm >= this.mk.tradeEnd) return;
     if (this.rules.noEntry.has(new Date(`${this.day}T00:00:00Z`).getUTCDay())) return;
     if (Math.sign(row.emaFast - row.emaSlow) !== want(this.cross.side)) return;
     if (!allOn(row, this.cross.side, rsi.level)) return;
@@ -301,7 +310,7 @@ class MultiIndicatorDaySim {
     const p = this.shared.pos;
     if (!p) return;
     this.carriedIn = true;
-    this.now = "09:15";
+    this.now = this.mk.open;
     const lastSeen = this.history[this.history.length - 1]?.date;
     if (lastSeen !== this.shared.lastDay) {
       this.exit(p.last, `data missing between ${this.shared.lastDay} and ${this.day}: closed at the last known price`, "FORCE", true);
@@ -310,7 +319,7 @@ class MultiIndicatorDaySim {
     p.days += 1;
     this.legs[p.side].strikesUsed.push(p.strike);
     if (!this.bars(p.side, p.strike)) {
-      const spot = this.index["09:15"]?.[0] ?? this.data.spot?.["09:15"];
+      const spot = this.index[this.mk.open]?.[0] ?? this.data.spot?.[this.mk.open];
       const intrinsic = spot ? Math.max(0, p.side === "CE" ? spot - p.strike : p.strike - spot) : p.last;
       this.exit(Math.max(intrinsic, 0.05), `strike ${p.strike} is outside today's data: closed at its intrinsic value`, "FORCE", true);
       return;
@@ -323,22 +332,22 @@ class MultiIndicatorDaySim {
   }
 
   run() {
-    const rows = indicatorRows(this.history, this.index, this.rules);
+    const rows = indicatorRows(this.history, this.index, this.rules, this.mk);
     this.rows = rows;
     const byEnd = new Map();
     rows.forEach((r, i) => { if (r.today) byEnd.set(r.end, i); });
-    if (!Object.keys(this.index).length) return "no NIFTY index candles for this day";
+    if (!Object.keys(this.index).length) return `no ${this.mk.gold ? "gold" : "NIFTY"} index candles for this day`;
     if (rows.length && !rows[rows.length - 1].ready) this.log("WARN", "not enough earlier candles to warm the indicators up: no signals today");
     this.takeOver(rows);
 
-    const squareOff = this.rules.holding === "intraday" ? "TIME EXIT 15:14"
-      : this.expiry ? "expiry day square-off 15:14"
-        : this.day >= this.shared.finalDay ? "end of the test range 15:14" : null;
+    const squareOff = this.rules.holding === "intraday" ? `TIME EXIT ${this.mk.tradeEnd}`
+      : this.expiry ? `expiry day square-off ${this.mk.tradeEnd}`
+        : this.day >= this.shared.finalDay ? `end of the test range ${this.mk.tradeEnd}` : null;
 
-    for (const hhmm of minutesBetween("09:15", "15:29")) {
+    for (const hhmm of minutesBetween(this.mk.open, this.mk.dataEnd)) {
       this.now = hhmm;
       const i = byEnd.get(hhmm);
-      if (squareOff && hhmm >= TRADE_END) {
+      if (squareOff && hhmm >= this.mk.tradeEnd) {
         const p = this.shared.pos;
         if (p) this.exit(this.bars(p.side, p.strike)?.[hhmm]?.[0] ?? p.last, squareOff, "FORCE");
       } else if (i !== undefined) {
@@ -357,7 +366,7 @@ class MultiIndicatorDaySim {
     if (left) {
       this.openAtEnd = {
         side: left.side, strike: left.strike, lot: left.lot, entryDate: left.entryDate, entryTime: left.entryTime, entryPrice: round(left.entryPrice),
-        lastPrice: round(left.last), unrealised: round((left.last - left.entryPrice) * left.lot * LOTSIZE),
+        lastPrice: round(left.last), unrealised: round((left.last - left.entryPrice) * left.lot * this.mk.lotSize * (this.mk.gold ? this.mk.lots : 1)),
       };
       this.closeReason = `holding ${left.side} ${left.strike} to the next day`;
     }
@@ -377,14 +386,14 @@ class MultiIndicatorDaySim {
     const hist = rows.map((x) => (x.ready && Number.isFinite(x.macd) ? round(x.macd - x.signal, 2) : null));
     const held = this.openAtEnd;
     // markers only for what happened today: a carried trade's entry belongs to an earlier chart
-    const today = this.trades.map((t) => (t.entryDate === this.day ? t : { ...t, entryTime: "09:15" }));
-    const open = held ? [{ side: held.side, strike: held.strike, entryTime: held.entryDate === this.day ? held.entryTime : "09:15", entryPrice: held.entryPrice, exitTime: "15:29", exitPrice: held.lastPrice, pnl: held.unrealised }] : [];
+    const today = this.trades.map((t) => (t.entryDate === this.day ? t : { ...t, entryTime: this.mk.open }));
+    const open = held ? [{ side: held.side, strike: held.strike, entryTime: held.entryDate === this.day ? held.entryTime : this.mk.open, entryPrice: held.entryPrice, exitTime: this.mk.dataEnd, exitPrice: held.lastPrice, pnl: held.unrealised }] : [];
     return {
       openPosition: held,
       carriedIn: this.carriedIn,
       charts: [
         indexChart({
-          title: `NIFTY ${tf}-min · EMA ${r.emaFast} / ${r.emaSlow} · Supertrend (${r.supertrend.period}, ${r.supertrend.factor})`,
+          title: `${this.mk.gold ? "Gold" : "NIFTY"} ${tf}-min · EMA ${r.emaFast} / ${r.emaSlow} · Supertrend (${r.supertrend.period}, ${r.supertrend.factor})`,
           subtitle: "signals come from this chart (MACD and RSI are in the panels below it); the trades are options",
           tf,
           rows,
@@ -415,7 +424,7 @@ class MultiIndicatorDaySim {
             },
           ],
         }),
-        ...optionTradeCharts(this.data, [...today, ...open], tf),
+        ...optionTradeCharts(this.data, [...today, ...open], tf, this.mk),
       ],
     };
   }
@@ -427,6 +436,9 @@ class MultiIndicatorDaySim {
 
 export async function runMultiIndicatorHoldingBacktest(input) {
   const rules = mihRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  if (mk.gold) rules.holding = "intraday";
   // weekdays are handled here (no new entries only), never by skipping the day: a held position must stay managed
   const options = { ...(input.options || {}), skipWeekdays: undefined };
 
@@ -438,7 +450,7 @@ export async function runMultiIndicatorHoldingBacktest(input) {
     }
     let analysis = ["No traded days in this range."];
     let summary = null;
-    const sum = summarize(run.days, 1);
+    const sum = summarize(run.days, 1, mk);
     if (sum) {
       const { trades, head, tail } = sum;
       summary = { ...sum.summary };
@@ -462,17 +474,18 @@ export async function runMultiIndicatorHoldingBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
+        lotSize: mk.lotSize,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         candleMinutes: rules.timeframe,
         indicators: `EMA ${rules.emaFast} / ${rules.emaSlow}, MACD (${rules.macd.fast}, ${rules.macd.slow}, ${rules.macd.signal}), Supertrend (${rules.supertrend.period}, ${rules.supertrend.factor}), RSI ${rules.rsi.length} against ${rules.rsi.level} on the NIFTY chart`,
         entry: "EMA crossover, then the first candle close where all four agree (CE buy side, PE sell side)",
         exit: "any one indicator turning opposite on a candle close",
-        holding: rules.holding === "carry" ? "held over days; closed on the expiry day at the latest" : "intraday, closed at 15:14",
+        holding: rules.holding === "carry" ? "held over days; closed on the expiry day at the latest" : `intraday, closed at ${mk.tradeEnd}`,
         lots: `${rules.lots.join(" / ")} alternating, restarting each day`,
         strike: rules.strikeMode === "offset" ? `${strikeLabel(rules.strikeOffset)} of the NIFTY at the signal` : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`,
         maxTrades: rules.maxTrades === null ? "no limit" : rules.maxTrades,
         noEntryDays: rules.noEntryDays,
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

@@ -19,9 +19,7 @@
 import {
   round,
   DaySim,
-  LOTSIZE,
   TRADE_START,
-  TRADE_END,
   TARGET_LTP,
   ROLL_LOWER,
   ROLL_UPPER,
@@ -29,7 +27,9 @@ import {
   PICK_MAX,
   TICK_EPS,
 } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { BacktestError } from "./backtest.service.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 
 // =========================
 // CONFIG
@@ -39,28 +39,52 @@ const TARGET_POINTS = 10;      // fixed target above entry
 const TICK_ENTRY_POINTS = 8;   // after a pivot touch: any tick >= pivot + 8 -> entry
 const LOTS = 1;
 
+/** gold: target and tick-entry distance are typed in price points (NIFTY keeps +10 / +8) */
+export function fixedTargetRules(options, mk = NIFTY_MARKET) {
+  if (!mk.gold) return { target: TARGET_POINTS, tickEntry: TICK_ENTRY_POINTS };
+  const o = options && typeof options === "object" ? options : {};
+  const errors = [];
+  const pts = (v, label, def, zero) => {
+    const n = v === undefined || v === null || v === "" ? def : Number(v);
+    if (!Number.isFinite(n) || n < 0 || (!zero && n === 0)) errors.push(`options.${label} must be a number${zero ? "" : " above 0"} (price points)`);
+    return n;
+  };
+  const r = { target: pts(o.targetPoints, "targetPoints", 3, false), tickEntry: pts(o.tickEntryPoints, "tickEntryPoints", 2, true) };
+  if (errors.length) throw new BacktestError("Invalid options", 400, errors);
+  return r;
+}
+
 // =========================
 // ONE DAY SIMULATION
 // =========================
 
 class PivotFixedTargetDaySim extends DaySim {
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
+
+  constructor(day, today, prev, index, ctx = {}) {
+    super(day, today, prev, index, ctx);
+    this.cfg = fixedTargetRules(ctx.options, this.mk);
+  }
+
   initLeg(name) {
     return { ...super.initLeg(name), lot: LOTS, maxLot: LOTS, target: null };
   }
 
   enterPosition(leg, price, pivot, reason = null) {
-    leg.target = round(price + TARGET_POINTS, 2);
+    leg.target = round(price + this.cfg.target, 2);
     super.enterPosition(leg, price, pivot, reason);
   }
 
   exitPosition(leg, price, reason, kind) {
-    const tradePnl = (price - leg.entryPrice) * LOTSIZE * leg.lot;
+    const qty = leg.lot * this.lotQty();
+    const cost = spreadCost(this.mk, qty / this.mk.lotSize);
+    const tradePnl = (price - leg.entryPrice) * qty - cost;
     leg.pnl += tradePnl;
     this.trades.push({
       side: leg.name,
       strike: leg.strike,
       lot: leg.lot,
-      quantity: leg.lot * LOTSIZE,
+      quantity: qty,
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -71,6 +95,7 @@ class PivotFixedTargetDaySim extends DaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - leg.entryPrice),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(tradePnl),
       sidePnlAfter: round(leg.pnl),
     });
@@ -92,7 +117,7 @@ class PivotFixedTargetDaySim extends DaySim {
 
   checkTickExits(leg, ltp) {
     if (ltp >= leg.target - 1e-9) {
-      this.exitPosition(leg, ltp, `Tick ${ltp.toFixed(2)} >= target ${leg.target} (entry + ${TARGET_POINTS})`, "TARGET");
+      this.exitPosition(leg, ltp, `Tick ${ltp.toFixed(2)} >= target ${leg.target} (entry + ${this.cfg.target})`, "TARGET");
       return true;
     }
     return false;
@@ -101,8 +126,8 @@ class PivotFixedTargetDaySim extends DaySim {
   checkTickEntry(leg, ltp) {
     const pivot = leg.armedPivot;
     if (!pivot || !this.inTradeWindow()) return false;
-    if (ltp >= pivot[1] + TICK_ENTRY_POINTS - 1e-9) {
-      this.enterPosition(leg, ltp, pivot, `Tick >= ${pivot[0]} ${pivot[1]} + ${TICK_ENTRY_POINTS}`);
+    if (ltp >= pivot[1] + this.cfg.tickEntry - 1e-9) {
+      this.enterPosition(leg, ltp, pivot, `Tick >= ${pivot[0]} ${pivot[1]} + ${this.cfg.tickEntry}`);
       return true;
     }
     return false;
@@ -116,9 +141,11 @@ class PivotFixedTargetDaySim extends DaySim {
     if (leg.position) {
       lv.push(leg.target);
     } else {
-      if (leg.armedPivot) lv.push(leg.armedPivot[1] + TICK_ENTRY_POINTS);
-      lv.push(ROLL_UPPER + TICK_EPS);
-      lv.push(ROLL_LOWER - TICK_EPS);
+      if (leg.armedPivot) lv.push(leg.armedPivot[1] + this.cfg.tickEntry);
+      if (!this.mk.gold) {
+        lv.push(ROLL_UPPER + TICK_EPS);
+        lv.push(ROLL_LOWER - TICK_EPS);
+      }
     }
     return lv;
   }
@@ -130,10 +157,15 @@ class PivotFixedTargetDaySim extends DaySim {
 
 /** these strategies have no settings: the check only exists so the job / access routes can treat them like the others */
 export const validatePivotFixedTargetOptions = () => {};
+/** gold: the typed distances; NIFTY has none */
+export const validatePivotFixedTargetGold = (options, mk) => { fixedTargetRules(options, mk); };
 
 export async function runNiftyOptionPivotFixedTargetBacktest(input) {
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const cfg = fixedTargetRules(input.options, mk);
   const assemble = (run) => {
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, LOTS, mk);
 
     let analysis = ["No traded days in this range."];
     if (sum) {
@@ -141,10 +173,10 @@ export async function runNiftyOptionPivotFixedTargetBacktest(input) {
       analysis = [...head];
       if (trades.length) {
         const tickEntries = trades.filter((t) => t.entryReason.startsWith("Tick")).length;
-        analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the +${TARGET_POINTS} target ` +
+        analysis.push(`${trades.length} trades, ${summary.winRatePct}% hit the +${cfg.target} target ` +
           `(avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}). The only stop is a candle close below the pivot, ` +
-          `so a loss can be bigger than the fixed ${TARGET_POINTS}-point win.`);
-        analysis.push(`${tickEntries} of ${trades.length} entries came from the pivot + ${TICK_ENTRY_POINTS} tick rule, ` +
+          `so a loss can be bigger than the fixed ${cfg.target}-point win.`);
+        analysis.push(`${tickEntries} of ${trades.length} entries came from the pivot + ${cfg.tickEntry} tick rule, ` +
           `${trades.length - tickEntries} from the candle-close rule.`);
       }
       analysis.push(...tail);
@@ -156,15 +188,15 @@ export async function runNiftyOptionPivotFixedTargetBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
+        lotSize: mk.lotSize,
         lots: LOTS,
-        targetLtp: TARGET_LTP,
-        rollRange: [ROLL_LOWER, ROLL_UPPER],
-        pickRange: [PICK_MIN, PICK_MAX],
-        targetPoints: TARGET_POINTS,
-        tickEntryPoints: TICK_ENTRY_POINTS,
+        ...(mk.gold
+          ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `1 lot trade = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" }
+          : { targetLtp: TARGET_LTP, rollRange: [ROLL_LOWER, ROLL_UPPER], pickRange: [PICK_MIN, PICK_MAX] }),
+        targetPoints: cfg.target,
+        tickEntryPoints: cfg.tickEntry,
         stopLoss: "1-min candle close below the entry pivot",
-        tradeWindow: [TRADE_START, TRADE_END],
+        tradeWindow: mk.gold ? [mk.select, mk.tradeEnd] : [TRADE_START, mk.tradeEnd],
       },
       summary: sum?.summary || null,
       analysis,

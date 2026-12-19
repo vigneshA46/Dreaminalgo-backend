@@ -22,16 +22,25 @@ const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${Stri
 export const LEVEL_TFS = ["4H", "1H"];
 
 /** one day of 1-min bars { hhmm: [o,h,l,c] } -> session candles of the timeframe */
-export function sessionCandles(bars, tf, date) {
+export function sessionCandles(bars, tf, date, mk = null) {
   const out = [];
-  for (const hhmm of minutesBetween("09:15", "15:29")) {
+  // NIFTY: the NSE session (09:15 - 15:30). Gold: your trading window, 1H candles from its start and 4H candles likewise
+  const open = mk?.gold ? toMin(mk.open) : 555;
+  const last = mk?.gold ? mk.dataEnd : "15:29";
+  const close = mk?.gold ? toMin(mk.dataEnd) + 1 : 930;
+  for (const hhmm of minutesBetween(mk?.gold ? mk.open : "09:15", last)) {
     const b = bars?.[hhmm];
     if (!b) continue;
     const m = toMin(hhmm);
     let k;
     let start;
     let end;
-    if (tf === "1H") {
+    if (mk?.gold) {
+      const size = tf === "1H" ? 60 : 240;
+      k = Math.floor((m - open) / size);
+      start = open + k * size;
+      end = Math.min(start + size, close);
+    } else if (tf === "1H") {
       k = Math.floor((m - 555) / 60);
       start = 555 + k * 60;
       end = Math.min(start + 60, 930);

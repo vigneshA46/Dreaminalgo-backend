@@ -39,9 +39,9 @@ import {
   RunLog,
   createData,
   isExpiryDay,
-  LOTSIZE,
 } from "./backtest.service.js";
-import { summarize, inr } from "./backtestRunner.js";
+import { summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { indexMarkers, optionTradeCharts, cleanCandles } from "./charts.js";
 import { enrichDay } from "./enrich.js";
 
@@ -79,30 +79,42 @@ const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${Stri
 
 const strikeLabel = (n) => (n === 0 ? "ATM" : n > 0 ? `ITM${n}` : `OTM${-n}`);
 
-// cycle k: range [rangeStart, readyAt) marked at readyAt, trades until windowEnd
-const CYCLE_DEFS = Array.from({ length: CYCLES }, (_, i) => {
-  const start = toMin(DAY_START) + 60 * i;
-  return {
-    k: i + 1,
-    rangeStart: toHHMM(start),
-    readyAt: toHHMM(start + 60),
-    windowEnd: i === CYCLES - 1 ? DAY_CLOSE : toHHMM(start + 120),
-  };
-});
+// cycle k: range [rangeStart, readyAt) marked at readyAt, trades until windowEnd.
+// NIFTY: 5 hourly ranges from 09:15. Gold: hourly ranges from the start of your window, as many as fit (up to 5, at least 1);
+// the last cycle trades until the window end.
+function cycleDefs(mk) {
+  const open = toMin(mk.open);
+  const close = toMin(mk.gold ? mk.tradeEnd : DAY_CLOSE);
+  const n = mk.gold ? Math.min(CYCLES, Math.floor((close - open) / 60) - 1) : CYCLES;
+  return Array.from({ length: Math.max(n, 0) }, (_, i) => {
+    const start = open + 60 * i;
+    return {
+      k: i + 1,
+      rangeStart: toHHMM(start),
+      readyAt: toHHMM(start + 60),
+      windowEnd: i === n - 1 ? toHHMM(close) : toHHMM(start + 120),
+    };
+  });
+}
 
 // =========================
 // ONE DAY SIMULATION
 // =========================
 
 class HourlyRangeDaySim {
-  constructor(day, options, index, rules) {
+  constructor(day, options, index, rules, mk = NIFTY_MARKET) {
     this.day = day;
+    this.mk = mk;
+    this.name = mk.gold ? "Gold" : "NIFTY";
+    this.dayStart = mk.open;
+    this.dayClose = mk.gold ? mk.tradeEnd : DAY_CLOSE;
+    this.lots = mk.gold ? mk.lots : LOTS;
     this.rules = rules;       // { candleMinutes, cycleMaxLoss, cycleMaxProfit, dayMaxLoss, dayMaxProfit, maxEntries, otherLineExit }
     this.candleMinutes = rules.candleMinutes;
     this.dayStoppedBy = null;
     this.options = options;   // nearest expiry 1-min option bars, today
     this.index = index;       // NIFTY 1-min bars { hhmm: [o, h, l, c] }
-    this.cycles = CYCLE_DEFS.map((d) => ({
+    this.cycles = cycleDefs(mk).map((d) => ({
       ...d, high: null, low: null, ready: false, pnl: 0, entries: 0, stoppedBy: null,
     }));
     this.active = null;       // cycle whose High / Low can be touched
@@ -135,7 +147,7 @@ class HourlyRangeDaySim {
       .map((m) => this.index[m])
       .filter(Boolean);
     if (!bars.length) {
-      this.log("RANGE", `C${cycle.k} has no NIFTY data for ${cycle.rangeStart}-${cycle.readyAt}, skipped`);
+      this.log("RANGE", `C${cycle.k} has no ${this.name} data for ${cycle.rangeStart}-${cycle.readyAt}, skipped`);
       return;
     }
     if (this.rules.rangeMode === "OPEN_CLOSE") {
@@ -173,7 +185,7 @@ class HourlyRangeDaySim {
   canEnter() {
     const c = this.active;
     return c && !this.pos && !this.dayStoppedBy && !c.stoppedBy && c.entries < this.rules.maxEntries &&
-      this.now < c.windowEnd && this.now < DAY_CLOSE;
+      this.now < c.windowEnd && this.now < this.dayClose;
   }
 
   // ---------- orders ----------
@@ -182,11 +194,11 @@ class HourlyRangeDaySim {
     const c = this.active;
     c.entries += 1;
     this.pos = {
-      cycle: c, side, strike, lots: LOTS, entry: price, ltp: price, entryTime: this.now,
+      cycle: c, side, strike, lots: this.lots, entry: price, ltp: price, entryTime: this.now,
       line: via.line, lineValue: via.value, signal: { ...candle, avg: round(avg) },
     };
     if (!this.legs[side].strikes.includes(strike)) this.legs[side].strikes.push(strike);
-    const reason = `NIFTY ${this.candleMinutes}-min close ${candle.close} ${side === "CE" ? ">" : "<"} ${via.line} ${via.value}, avg ${round(avg)}`;
+    const reason = `${this.name} ${this.candleMinutes}-min close ${candle.close} ${side === "CE" ? ">" : "<"} ${via.line} ${via.value}, avg ${round(avg)}`;
     this.pos.reason = reason;
     const max = Number.isFinite(this.rules.maxEntries) ? `/${this.rules.maxEntries}` : "";
     this.log("ENTRY", `C${c.k} BUY ${side} ${strike} @ ${price.toFixed(2)} (entry ${c.entries}${max}) | ${reason}`, {
@@ -199,16 +211,17 @@ class HourlyRangeDaySim {
   exit(price, reason, kind) {
     const p = this.pos;
     const c = p.cycle;
-    const tradePnl = (price - p.entry) * LOTSIZE * p.lots;
+    const cost = spreadCost(this.mk, p.lots); // the broker's spread, once per trade (0 when off)
+    const tradePnl = (price - p.entry) * this.mk.lotSize * p.lots - cost;
     c.pnl += tradePnl;
     this.legs[p.side].pnl += tradePnl;
     this.trades.push({
       cycle: c.k,
       side: p.side,
       strike: p.strike,
-      strikeType: strikeLabel(this.rules.strikeOffset),
+      strikeType: this.mk.gold ? "-" : strikeLabel(this.rules.strikeOffset),
       lot: p.lots,
-      quantity: p.lots * LOTSIZE,
+      quantity: p.lots * this.mk.lotSize,
       entryTime: p.entryTime,
       entryPrice: round(p.entry),
       exitTime: this.now,
@@ -223,6 +236,7 @@ class HourlyRangeDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - p.entry),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(tradePnl),
       cyclePnlAfter: round(c.pnl),
       sidePnlAfter: round(this.legs[p.side].pnl),
@@ -269,7 +283,7 @@ class HourlyRangeDaySim {
       if (broke) {
         const bar = this.optionBar(p.side, p.strike, m);
         this.exit(bar ? bar[0] : p.ltp,
-          `NIFTY ${this.candleMinutes}-min close ${candle.close} ${p.side === "CE" ? "<" : ">"} ${p.line} ${p.lineValue}`, "SL");
+          `${this.name} ${this.candleMinutes}-min close ${candle.close} ${p.side === "CE" ? "<" : ">"} ${p.line} ${p.lineValue}`, "SL");
       }
       // an SL on this candle may be followed by an entry on the very same candle (e.g. CE stopped, PE condition true)
       if (this.pos) return;
@@ -290,7 +304,8 @@ class HourlyRangeDaySim {
     // ATM from the signal close, then n strikes in-the-money: CE below ATM, PE above
     const atm = Math.round(c / STRIKE_STEP) * STRIKE_STEP;
     const n = this.rules.strikeOffset;
-    const strike = side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP;
+    const strike = this.mk.gold ? this.options[side].keys().next().value // the one gold series
+      : side === "CE" ? atm - n * STRIKE_STEP : atm + n * STRIKE_STEP;
     const bar = this.optionBar(side, strike, m);
     if (!bar) {
       this.log("SKIP", `${side} ${strike} has no option price at ${m}, signal skipped`, { side, strike });
@@ -306,7 +321,7 @@ class HourlyRangeDaySim {
     const r = this.rules;
     const [o, h, l, c] = bar;
     const path = c >= o ? [o, l, h, c] : [o, h, l, c];
-    const qty = LOTSIZE * p.lots;
+    const qty = this.mk.lotSize * p.lots;
     // option prices where a limit would be hit (fixed for the whole trade)
     const dayRealized = this.realizedDay();
     const lossPrices = [];
@@ -366,7 +381,7 @@ class HourlyRangeDaySim {
     const b = this.rules.touchBuffer;
     if (!(lo <= value + b && hi >= value - b)) return;
     const cycle = p.cycle;
-    this.exit(optionBar ? optionBar[3] : p.ltp, `NIFTY touched C${cycle.k} ${line} ${value} (other line)`, "LINE_TOUCH");
+    this.exit(optionBar ? optionBar[3] : p.ltp, `${this.name} touched C${cycle.k} ${line} ${value} (other line)`, "LINE_TOUCH");
     if (this.active === cycle && !cycle.stoppedBy && !this.dayStoppedBy) {
       this.touch = { line, value, time: this.now };
       this.log("TOUCH", `C${cycle.k} ${line} ${value} armed by the exit touch (no fresh touch needed)`, { cycle: cycle.k, line, value });
@@ -384,7 +399,7 @@ class HourlyRangeDaySim {
     if (!hits.length) return;
     const [line, value] = hits.reduce((a, b) => (Math.abs(b[1] - bar[3]) < Math.abs(a[1] - bar[3]) ? b : a));
     if (!this.touch || this.touch.line !== line) {
-      this.log("TOUCH", `NIFTY touched C${this.active.k} ${line} ${value}`, { cycle: this.active.k, line, value });
+      this.log("TOUCH", `${this.name} touched C${this.active.k} ${line} ${value}`, { cycle: this.active.k, line, value });
     }
     this.touch = { line, value, time: this.now };
   }
@@ -392,23 +407,23 @@ class HourlyRangeDaySim {
   // ---------- day ----------
 
   run() {
-    if (!Object.keys(this.index).length) return "no NIFTY index data for this day";
+    if (!Object.keys(this.index).length) return `no ${this.name} index data for this day`;
     let prevClose = null;
 
-    for (const m of minutesBetween(DAY_START, "15:29")) {
+    for (const m of minutesBetween(this.dayStart, this.mk.dataEnd)) {
       this.now = m;
 
-      if (m >= DAY_CLOSE) {
+      if (m >= this.dayClose) {
         if (this.pos) {
           const bar = this.optionBar(this.pos.side, this.pos.strike, m);
-          this.exit(bar ? bar[0] : this.pos.ltp, `Day close ${DAY_CLOSE}`, "FORCE");
+          this.exit(bar ? bar[0] : this.pos.ltp, `Day close ${this.dayClose}`, "FORCE");
         }
-        this.closeReason = `TIME EXIT ${DAY_CLOSE}`;
+        this.closeReason = `TIME EXIT ${this.dayClose}`;
         break;
       }
 
       const ib = this.index[m];
-      const boundary = (toMin(m) - toMin(DAY_START)) % this.candleMinutes === 0;
+      const boundary = (toMin(m) - toMin(this.dayStart)) % this.candleMinutes === 0;
 
       // completed candle -> SL / entry, then newly completed hourly range
       if (boundary && this.candle) this.onCandleClose(this.candle);
@@ -438,7 +453,7 @@ class HourlyRangeDaySim {
         prevClose = ib[3];
       }
     }
-    if (!this.closeReason) this.closeReason = `TIME EXIT ${DAY_CLOSE}`;
+    if (!this.closeReason) this.closeReason = `TIME EXIT ${this.dayClose}`;
     return null;
   }
 
@@ -446,10 +461,10 @@ class HourlyRangeDaySim {
   indexCandles() {
     const out = [];
     let cur = null;
-    for (const m of minutesBetween(DAY_START, "15:29")) {
+    for (const m of minutesBetween(this.dayStart, this.mk.dataEnd)) {
       const b = this.index[m];
       if (!b) continue;
-      const start = toHHMM(toMin(DAY_START) + Math.floor((toMin(m) - toMin(DAY_START)) / this.candleMinutes) * this.candleMinutes);
+      const start = toHHMM(toMin(this.dayStart) + Math.floor((toMin(m) - toMin(this.dayStart)) / this.candleMinutes) * this.candleMinutes);
       if (!cur || cur.time !== start) {
         cur = { time: start, end: toHHMM(toMin(start) + this.candleMinutes), open: b[0], high: b[1], low: b[2], close: b[3] };
         out.push(cur);
@@ -476,7 +491,7 @@ class HourlyRangeDaySim {
     return [
       {
         id: "index",
-        title: this.rules.rangeMode === "OPEN_CLOSE" ? `NIFTY ${tf}-min · hourly Open / Close` : `NIFTY ${tf}-min · hourly High / Low`,
+        title: this.rules.rangeMode === "OPEN_CLOSE" ? `${this.name} ${tf}-min · hourly Open / Close` : `${this.name} ${tf}-min · hourly High / Low`,
         subtitle: this.rules.rangeMode === "OPEN_CLOSE"
           ? "dashed lines = each hour's open and close (upper / lower), traded in the next hour"
           : "dashed lines = each hourly range, traded in the next hour",
@@ -486,7 +501,7 @@ class HourlyRangeDaySim {
         levels,
         markers: indexMarkers(this.trades),
       },
-      ...optionTradeCharts(this.options, this.trades, tf),
+      ...optionTradeCharts(this.options, this.trades, tf, this.mk),
     ];
   }
 
@@ -509,8 +524,16 @@ class HourlyRangeDaySim {
 // RUNNER
 // =========================
 
-async function runHourlyRangeTouch(input, { strategy, rules }) {
+async function runHourlyRangeTouch(input, { strategy, rules, goldOk = false }) {
   const { candleMinutes } = rules;
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const lots = mk.gold ? mk.lots : LOTS;
+  const dayClose = mk.gold ? mk.tradeEnd : DAY_CLOSE;
+  // the fixed versions carry rupee limits: only the versions with your own limits take part on gold
+  if (mk.gold && !goldOk) throw new BacktestError("This strategy is not available on gold yet", 400, [`${strategy} has fixed rupee limits; use the custom version on ${mk.label}`]);
+  const cycleList = cycleDefs(mk);
+  if (!cycleList.length) throw new BacktestError("Trading window too short", 400, ["the hourly range strategies need a window of at least 2 hours"]);
   const started = Date.now();
   const log = new RunLog();
   const dh = createData(input, log);
@@ -521,7 +544,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
   let cumulative = 0;
 
   const assemble = () => {
-    const sum = summarize(days, LOTS);
+    const sum = summarize(days, lots, mk);
     let summary = null;
     let analysis = ["No traded days in this range."];
     if (sum) {
@@ -551,7 +574,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       analysis = [...head];
       if (trades.length) {
         const ce = trades.filter((t) => t.side === "CE").length;
-        analysis.push(`${trades.length} trades (${ce} CE / ${trades.length - ce} PE). Exits: ` +
+        analysis.push(`${trades.length} trades (${ce} ${mk.gold ? "BUY" : "CE"} / ${trades.length - ce} ${mk.gold ? "SELL" : "PE"}). Exits: ` +
           Object.entries(summary.exits).map(([k, v]) => `${k} ${v}`).join(", ") +
           `. Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         const stops = [];
@@ -582,14 +605,15 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        cycles: CYCLE_DEFS.map((c) => ({ cycle: c.k, range: [c.rangeStart, c.readyAt], window: [c.readyAt, c.windowEnd] })),
+        lotSize: mk.lotSize,
+        lots,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        cycles: cycleList.map((c) => ({ cycle: c.k, range: [c.rangeStart, c.readyAt], window: [c.readyAt, c.windowEnd] })),
         candleMinutes,
         rangeMode: rules.rangeMode,
-        confirmation: `avg = (O+H+L+C)/4 of the ${candleMinutes}-min NIFTY candle: CE line < avg < close, PE close < avg < line`,
-        strike: `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
-        stopLoss: `${candleMinutes}-min NIFTY close back through the entry line`,
+        confirmation: `avg = (O+H+L+C)/4 of the ${candleMinutes}-min ${mk.gold ? "gold" : "NIFTY"} candle: CE line < avg < close, PE close < avg < line`,
+        strike: mk.gold ? "not used (gold has no strikes)" : `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,
+        stopLoss: `${candleMinutes}-min ${mk.gold ? "gold" : "NIFTY"} close back through the entry line`,
         cycleMaxLoss: rules.cycleMaxLoss,
         cycleMaxProfit: rules.cycleMaxProfit,
         dayMaxLoss: rules.dayMaxLoss,
@@ -598,9 +622,9 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
         touchBufferPoints: rules.touchBuffer,
         maxEntriesPerCycle: Number.isFinite(rules.maxEntries) ? rules.maxEntries : "no limit",
         otherLineExit: rules.otherLineExit
-          ? "a NIFTY tick touching the cycle's other line exits; that line stays armed in the same cycle"
+          ? `a ${mk.gold ? "gold" : "NIFTY"} tick touching the cycle's other line exits; that line stays armed in the same cycle`
           : false,
-        dayClose: DAY_CLOSE,
+        dayClose,
       },
       summary,
       analysis,
@@ -610,7 +634,8 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       meta: {
         apiCalls: dh.calls,
         durationSec: round((Date.now() - started) / 1000, 1),
-        dataSource: input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/intraday (NIFTY index 1-min) + /v2/charts/rollingoption (options, ATM±10)",
+        ...(mk.gold ? { market: mk.key, currency: mk.currency } : {}),
+        dataSource: mk.gold ? "Dukascopy XAUUSD 1-min bars (mid price) from Cloudflare R2" : input.dataSource === "cloudflare" ? "Cloudflare R2 copy of the Dhan data (1-min)" : "Dhan /v2/charts/intraday (NIFTY index 1-min) + /v2/charts/rollingoption (options, ATM±10)",
       },
     };
   };
@@ -646,7 +671,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       index = { ...(await dh.indexDay(day)) };
       // fallback only: the real 09:15 candle normally comes with the index data. Without it the
       // first hour's High / Low can be off, so say so
-      if (!index["09:15"] && options.spot["09:15"]) {
+      if (!mk.gold && !index["09:15"] && options.spot["09:15"]) {
         const s = options.spot["09:15"];
         index["09:15"] = [s, s, s, s];
         log.warn("NIFTY 09:15 candle missing from Dhan, using a flat price from the option feed — first-hour High / Low may be off", day);
@@ -666,7 +691,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
 
     let sim;
     try {
-      sim = new HourlyRangeDaySim(day, options, index, rules);
+      sim = new HourlyRangeDaySim(day, options, index, rules, mk);
       const err = sim.run();
       if (err) {
         days.push({ ...rec, status: "skipped", message: err });
@@ -715,7 +740,7 @@ async function runHourlyRangeTouch(input, { strategy, rules }) {
       ...(rules.includeCandles && !input.slim ? { indexCandles: sim.indexCandles() } : {}),
       trades: sim.trades,
     };
-    enrichDay(out, options); // per-trade best / worst / after-exit detail and the day's market + running P&L, for the analysis
+    enrichDay(out, options, mk); // per-trade best / worst / after-exit detail and the day's market + running P&L, for the analysis
     // the day's charts: handed to a background job's store, or sent with a single-day result (never saved)
     const charts = sim.buildCharts();
     if (input.collectCharts) input.collectCharts(day, charts);
@@ -816,8 +841,8 @@ export const validateCustomOptions = (options) => {
 
 // custom: 1 / 3 / 5-min candles, optional day / cycle SL and profit, no entry limit, other-line exit
 export const runNiftyHourlyRangeTouchCustomBacktest = (input) =>
-  runHourlyRangeTouch(input, { strategy: "nifty_hourly_range_touch_custom", rules: customRules(input.options) });
+  runHourlyRangeTouch(input, { strategy: "nifty_hourly_range_touch_custom", rules: customRules(input.options), goldOk: true });
 
 // same as custom, but the hourly range is the hour's OPEN and CLOSE (upper = larger, lower = smaller) instead of High / Low
 export const runNiftyHourlyOpenCloseTouchBacktest = (input) =>
-  runHourlyRangeTouch(input, { strategy: "nifty_hourly_open_close_touch", rules: { ...customRules(input.options), rangeMode: "OPEN_CLOSE" } });
+  runHourlyRangeTouch(input, { strategy: "nifty_hourly_open_close_touch", rules: { ...customRules(input.options), rangeMode: "OPEN_CLOSE" }, goldOk: true });
