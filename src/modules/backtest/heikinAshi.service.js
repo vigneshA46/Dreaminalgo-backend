@@ -28,12 +28,13 @@
  *          day MTM target / SL and the square-off time.
  */
 
-import { BacktestError, round, minutesBetween, buildSummary, LOTSIZE } from "./backtest.service.js";
-import { runDays, inr, validateSkipWeekdays } from "./backtestRunner.js";
+import { BacktestError, round, minutesBetween, buildSummary } from "./backtest.service.js";
+import { runDays, validateSkipWeekdays } from "./backtestRunner.js";
+import { NIFTY_MARKET, money } from "./market.js";
 import { indexChart, indexMarkers, optionTradeCharts, aggregateBars } from "./charts.js";
 import { PivotBasedDaySim, pivotRules } from "./pivotBased.service.js";
 import { strikeLabel } from "./firstCandleLine.service.js";
-import { buildSeries, rangeSelection, buildRange, rangeLevels, indicatorSettings, indicatorsAgree, indicatorLines, INDICATOR_DEFAULTS, RANGE_SELECTION_DEFAULTS } from "./rangeSeries.js";
+import { buildSeries, rangeSelection, buildRange, rangeLevels, indicatorSettings, indicatorsAgree, indicatorLines, INDICATOR_DEFAULTS, mergeTracking } from "./rangeSeries.js";
 
 export const HA_DEFAULTS = {
   mode: "option", // option | index
@@ -87,15 +88,20 @@ export const isStrongBear = (r) => r.c < r.o && round(r.o, 2) === round(r.h, 2);
 // =========================
 
 /** request body "options" -> rules; throws BacktestError(400) with the messages */
-export function haRules(raw = {}) {
+export function haRules(raw = {}, mk = null) {
+  const gold = !!mk?.gold;
   const o = raw && typeof raw === "object" ? raw : {};
   const D = HA_DEFAULTS;
   const errors = [];
   const pick = (k) => (o[k] === undefined ? D[k] : o[k]);
-  const tradeStart = pick("tradeStart");
-  const squareOff = pick("squareOff");
-  if (!isTime(tradeStart) || tradeStart < START_MIN) errors.push(`options.tradeStart must be a time from ${START_MIN} (HH:MM)`);
-  if (!isTime(squareOff) || squareOff > END_MAX) errors.push(`options.squareOff must be a time up to ${END_MAX} (HH:MM)`);
+  // gold: the times are UTC inside your trading window; a blank box = 5 minutes after the window start / the window end
+  const blank = (v) => v === undefined || v === null || v === "";
+  const tradeStart = gold && blank(o.tradeStart) ? hhmmOf(toMin(mk.open) + 5) : pick("tradeStart");
+  const squareOff = gold && blank(o.squareOff) ? mk.tradeEnd : pick("squareOff");
+  const minStart = gold ? mk.select : START_MIN;
+  const maxEnd = gold ? mk.tradeEnd : END_MAX;
+  if (!isTime(tradeStart) || tradeStart < minStart) errors.push(`options.tradeStart must be a time from ${minStart} (HH:MM)${gold ? ", inside your trading window" : ""}`);
+  if (!isTime(squareOff) || squareOff > maxEnd) errors.push(`options.squareOff must be a time up to ${maxEnd} (HH:MM)${gold ? ", inside your trading window" : ""}`);
   if (isTime(tradeStart) && isTime(squareOff) && tradeStart >= squareOff) errors.push("options.tradeStart must be before options.squareOff");
 
   // the newer settings, with the defaults filled in
@@ -141,8 +147,7 @@ export function haRules(raw = {}) {
   let rearmMode = null;
   let rangeStop = null;
   if (useRange) {
-    const given = o.tracking && typeof o.tracking === "object" ? o.tracking : {};
-    range = rangeSelection({ tracking: { ...RANGE_SELECTION_DEFAULTS.tracking, ...given }, basis: o.basis === undefined ? RANGE_SELECTION_DEFAULTS.basis : o.basis }, errors);
+    range = rangeSelection({ tracking: mergeTracking(o.tracking, mk), basis: o.basis === undefined || (gold && o.basis === "") ? "highlow" : o.basis }, errors, mk);
     rangeHeikin = oneOf("rangeCandle", ["normal", "heikin"]) === "heikin";
     rearmMode = oneOf("rearmMode", ["retest", "colour"]);
     if (oneOf("stopFrom", ["candle", "range"]) === "range") {
@@ -184,9 +189,9 @@ export function haRules(raw = {}) {
   return { ...pivot, ...indicators, tradeStart, squareOff, maxTrades, maxPerSide, candleTrail, useRange, range, rangeHeikin, rearmMode, rangeStop };
 }
 
-export const validateHeikinAshiOptions = (options) => {
+export const validateHeikinAshiOptions = (options, mk = null) => {
   validateSkipWeekdays(options);
-  haRules(options);
+  haRules(options, mk);
 };
 
 // =========================
@@ -195,8 +200,8 @@ export const validateHeikinAshiOptions = (options) => {
 
 class HeikinAshiDaySim extends PivotBasedDaySim {
   static indexHistoryDays = 4; // warm-up of the NIFTY chart in index mode
-  static rulesFrom(options) {
-    return haRules(options);
+  static rulesFrom(options, mk) {
+    return haRules(options, mk);
   }
   static wantsPrev(options) {
     try {
@@ -224,14 +229,14 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
       const r = this.rules;
       const before = this.isIndex ? this.history.map((d) => d.bars) : [this.prev?.[side]?.get(strike)].filter(Boolean);
       const today = this.isIndex ? this.index : this.data[side].get(strike);
-      s = buildSeries(before, today, { tf: r.timeframe, heikin: true, supertrend: r.supertrend, rsi: r.rsi, hull: r.hull, emaLengths: r.emas?.lengths });
+      s = buildSeries(before, today, { tf: r.timeframe, heikin: true, supertrend: r.supertrend, rsi: r.rsi, hull: r.hull, emaLengths: r.emas?.lengths }, this.mk);
       this.series.set(key, s);
     }
     return s;
   }
 
   rangeOf(bars, prevBars) {
-    return buildRange(bars, prevBars, this.rules.range, this.rules.rangeHeikin, this.rules.timeframe);
+    return buildRange(bars, prevBars, this.rules.range, this.rules.rangeHeikin, this.rules.timeframe, this.mk);
   }
 
   /** no pivots: any strike with a price (and, with a range, with bars in its window) can be traded */
@@ -257,24 +262,24 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
 
   setup() {
     if (!this.isIndex) return super.setup();
-    if (!Object.keys(this.index).length) return { error: "no NIFTY index data for this day" };
+    if (!Object.keys(this.index).length) return { error: `no ${this.name} index data for this day` };
     this.indexRange = null;
     if (this.rules.useRange) {
       this.indexRange = this.rangeOf(this.index, this.history.map((d) => d.bars));
-      if (!this.indexRange) return { error: `no NIFTY bars between ${this.rules.range.from} and ${this.rules.range.to} for the range` };
+      if (!this.indexRange) return { error: `no ${this.name} bars between ${this.rules.range.from} and ${this.rules.range.to} for the range` };
     }
     for (const leg of Object.values(this.legs)) {
       leg.skipFirstCandle = false;
       leg.levels = this.indexRange?.lines || [];
       this.armRange(leg, this.indexRange);
     }
-    return { start: "09:15" };
+    return { start: this.mk.open };
   }
 
   feed(leg, bar) {
     const kPrev = leg.bucket ? leg.bucket.k : null;
     const out = super.feed(leg, bar);
-    this.closedStart = out?.candle && kPrev !== null ? 555 + kPrev * this.rules.timeframe : null;
+    this.closedStart = out?.candle && kPrev !== null ? toMin(this.mk.open) + kPrev * this.rules.timeframe : null;
     return out;
   }
 
@@ -468,7 +473,7 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
   run() {
     const prep = this.setup();
     if (prep.error) return prep.error;
-    for (const hhmm of minutesBetween(prep.start, "15:29")) {
+    for (const hhmm of minutesBetween(prep.start, this.mk.dataEnd)) {
       this.now = hhmm;
       // the leg that holds the position goes first, so its exit frees the other side
       const order = this.legs.PE.position && !this.legs.CE.position ? ["PE", "CE"] : ["CE", "PE"];
@@ -492,7 +497,7 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
     const tf = this.rules.timeframe;
     const haRows = (rows) => rows.map((h) => ({ time: h.start, end: h.end, open: round(h.o, 2), high: round(h.h, 2), low: round(h.l, 2), close: round(h.c, 2) }));
     const stopLine = (name, color, stops, candles) => (stops ? [{ name, color, values: candles.map((x) => stops.get(x.time) ?? null) }] : []);
-    const traded = optionTradeCharts(this.data, this.trades, tf);
+    const traded = optionTradeCharts(this.data, this.trades, tf, this.mk);
 
     const w = this.rules.range;
     const window = w && { from: w.from, to: w.to, basis: w.basis };
@@ -501,10 +506,10 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
     if (this.isIndex) {
       const rows = this.seriesFor().rows.filter((r) => r.today);
       const chart = indexChart({
-        title: `NIFTY ${tf}-min Heikin Ashi`,
+        title: `${this.name} ${tf}-min Heikin Ashi`,
         subtitle: "signals, stops and exits are read here; entries and exits are the traded options",
         tf,
-        rows: aggregateBars(this.index, tf),
+        rows: aggregateBars(this.index, tf, this.mk.open, this.mk.dataEnd),
         markers: indexMarkers(this.trades),
         levels: this.indexRange ? rangeLevels(this.indexRange) : [],
       });
@@ -514,7 +519,7 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
         ...stopLine("CE stop", "#7048e8", this.stopAt.get("CE"), chart.candles),
         ...stopLine("PE stop", "#e8590c", this.stopAt.get("PE"), chart.candles),
       ];
-      return { range: window && { ...window, NIFTY: shown(this.indexRange) }, charts: [chart, ...traded] };
+      return { range: window && { ...window, [this.name === "Gold" ? "Gold" : "NIFTY"]: shown(this.indexRange) }, charts: [chart, ...traded] };
     }
 
     // option mode: both sides' options, also a side without a trade
@@ -547,10 +552,12 @@ class HeikinAshiDaySim extends PivotBasedDaySim {
 // =========================
 
 export async function runHeikinAshiBacktest(input) {
-  const rules = haRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const rules = haRules(input.options, input.mk);
+  const inr = (x) => money(x, mk);
 
   const assemble = (run) => {
-    const { summary, analysis } = buildSummary(run.days);
+    const { summary, analysis } = buildSummary(run.days, mk);
     const ok = run.days.filter((d) => d.status === "ok");
     const lines = [...analysis];
     for (const d of ok) d.tradeStops = d.trades.filter((t) => t.exitType === "TRADE_SL").length;
@@ -568,15 +575,18 @@ export async function runHeikinAshiBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: 1,
+        lotSize: mk.lotSize,
+        lots: mk.lots ?? 1,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         description:
-          rules.mode === "index"
+          mk.gold
+            ? "Heikin Ashi of gold: a green candle with open = low buys gold (BUY), a red candle with open = high sells it (SELL), at the next candle's open"
+            : rules.mode === "index"
             ? "Heikin Ashi of the NIFTY: a green candle with open = low buys a CE, a red candle with open = high buys a PE, at the next candle's open"
             : "Heikin Ashi of each option's own chart: a green candle with open = low buys at the next candle's open",
         mode: rules.mode,
         candleMinutes: rules.timeframe,
-        strike: `${rules.strikeMode === "offset" ? strikeLabel(rules.strikeOffset) : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`} ${rules.mode === "index" ? "at the entry" : "at 09:16"}`,
+        strike: mk.gold ? "not used (gold has no strikes)" : `${rules.strikeMode === "offset" ? strikeLabel(rules.strikeOffset) : `LTP ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`} ${rules.mode === "index" ? "at the entry" : "at 09:16"}`,
         stopLoss: "wick of the last opposite candle with no wick on its own side, today; no stop when there is none ahead of the price",
         exit: "an opposite candle with open = high (PE on the index chart: open = low): sold at the next candle's open",
         range: rules.useRange ? { ...rules.range, candles: rules.rangeHeikin ? "heikin" : "normal", rearm: rules.rearmMode, stop: rules.rangeStop || "candle rule" } : null,

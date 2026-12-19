@@ -55,6 +55,7 @@ export const BACKTEST_STRATEGIES = {
       "Stop = the low of the last red candle with open = high before it; a later red candle with open = high exits at the next candle's open. 1 lot, one position at a time, trade start and square-off time, day MTM target / SL. " +
       "Signals from each option chart or from the NIFTY chart (mirrored for PE), trades per day / per side, Supertrend / RSI / Hull MA / EMA / VWAP confirmation, per-trade SL and target, points / money / candle-low trailing, optional range breakout filter (candle or time range) with retest / colour re-arm and a range-line stop.",
     run: runHeikinAshiBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_reversal_levels_option_buying: {
     title: "Reversal_levels_strategy",
@@ -83,6 +84,7 @@ export const BACKTEST_STRATEGIES = {
       "no-entry time ranges, no-trade weekdays, day MTM target / SL. Also: normal or Heikin Ashi candles (or no range, colour entry only), 1 or 2 candle confirmation, Supertrend / RSI / Hull MA / EMA confirmation, " +
       "previous-candle trailing with a buffer, colour change exit (or as the Heikin Ashi stop loss), per-side trade limit, trade start / square-off time and an optional stop for tick entries (a tick N points beyond the line or a candle close beyond it).",
     run: runRangeTracingBacktest,
+    markets: ["nifty", "xauusd"],
   },
   pivot_option_buying_cum: {
     title: "Pivot_based_buying_strategy",

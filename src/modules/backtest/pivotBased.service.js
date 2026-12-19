@@ -319,7 +319,7 @@ export class PivotBasedDaySim {
     this.prev2 = ctx.prev2 || null;
     this.index = index || {};
     this.history = ctx.history || [];
-    this.rules = this.constructor.rulesFrom(ctx.options);
+    this.rules = this.constructor.rulesFrom(ctx.options, ctx.market);
     this.mk = ctx.market || NIFTY_MARKET;
     this.name = this.mk.gold ? "Gold" : "NIFTY";
     this.selectBar = this.mk.select; // the strike is picked on the close of this bar

@@ -54,10 +54,12 @@ export function hullSeries(closes, n) {
  * prevBars: bars of the earlier days (oldest first), todayBars: today's 1-min bars.
  * -> { rows: [{ today, start, end, o, h, l, c, st, rsi, hull, ema: { len: value } }], byStart: Map(today's start -> row) }
  */
-export function buildSeries(prevBars, todayBars, { tf, heikin, supertrend, rsi, hull, emaLengths }) {
+export function buildSeries(prevBars, todayBars, { tf, heikin, supertrend, rsi, hull, emaLengths }, mk = null) {
+  const open = mk?.open ?? "09:15";
+  const last = mk?.dataEnd ?? "15:29";
   const candles = [
-    ...prevBars.flatMap((bars) => buildCandles(bars, tf).map((c) => ({ ...c, today: false }))),
-    ...buildCandles(todayBars || {}, tf).map((c) => ({ ...c, today: true })),
+    ...prevBars.flatMap((bars) => buildCandles(bars, tf, open, last).map((c) => ({ ...c, today: false }))),
+    ...buildCandles(todayBars || {}, tf, open, last).map((c) => ({ ...c, today: true })),
   ];
   let ha = null;
   const rows = candles.map((c) => {
@@ -82,10 +84,12 @@ export function buildSeries(prevBars, todayBars, { tf, heikin, supertrend, rsi, 
  * Heikin Ashi bars [o, h, l, c] the range is drawn from. candle tracking: the Heikin Ashi candle of the tracked window
  * (its open comes from the candles before it); time tracking: the Heikin Ashi candles (of tf minutes) inside the window.
  */
-export function haRangeBars(prevBars, todayBars, { kind, from, to, tf }) {
-  const cut = (a, b) => Object.fromEntries(minutesBetween(a, "15:29").filter((m) => m < b && todayBars?.[m]).map((m) => [m, todayBars[m]]));
-  const upTo = cut("09:15", kind === "candle" ? from : to);
-  const before = [...prevBars.flatMap((bars) => buildCandles(bars, tf)), ...buildCandles(upTo, tf)];
+export function haRangeBars(prevBars, todayBars, { kind, from, to, tf }, mk = null) {
+  const open = mk?.open ?? "09:15";
+  const last = mk?.dataEnd ?? "15:29";
+  const cut = (a, b) => Object.fromEntries(minutesBetween(a, last).filter((m) => m < b && todayBars?.[m]).map((m) => [m, todayBars[m]]));
+  const upTo = cut(open, kind === "candle" ? from : to);
+  const before = [...prevBars.flatMap((bars) => buildCandles(bars, tf, open, last)), ...buildCandles(upTo, tf, open, last)];
   let ha = null;
   if (kind === "candle") {
     for (const c of before) ha = haCandle(c, ha);
@@ -94,7 +98,7 @@ export function haRangeBars(prevBars, todayBars, { kind, from, to, tf }) {
     const x = haCandle({ open: win[0][0], high: Math.max(...win.map((b) => b[1])), low: Math.min(...win.map((b) => b[2])), close: win[win.length - 1][3] }, ha);
     return [[x.open, x.high, x.low, x.close]];
   }
-  const firstToday = before.length - buildCandles(upTo, tf).length; // earlier days come first
+  const firstToday = before.length - buildCandles(upTo, tf, open, last).length; // earlier days come first
   const out = [];
   before.forEach((c, i) => {
     ha = haCandle(c, ha);
@@ -186,8 +190,23 @@ const toMin = (x) => Number(x.slice(0, 2)) * 60 + Number(x.slice(3));
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 const isTime = (x) => typeof x === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(x);
 
+/** the tracking window used when nothing is typed: NIFTY 09:15 + 15 min; gold: the first 15 minutes of the user's window */
+export function rangeDefaults(mk) {
+  if (!mk?.gold) return RANGE_SELECTION_DEFAULTS;
+  return { tracking: { kind: "candle", start: mk.open, tf: 15, from: mk.open, to: toHHMM(toMin(mk.open) + 15) }, basis: "highlow" };
+}
+
+/** typed tracking over the defaults; on gold a blank box means "from my window" */
+export function mergeTracking(given, mk) {
+  const d = rangeDefaults(mk).tracking;
+  const g = given && typeof given === "object" ? given : {};
+  return { ...d, ...(mk?.gold ? Object.fromEntries(Object.entries(g).filter(([, v]) => v !== "" && v !== null)) : g) };
+}
+
 /** checked tracking window and basis -> { kind, from, to, basis, single }; problems are added to errors */
-export function rangeSelection(merged, errors) {
+export function rangeSelection(merged, errors, mk = null) {
+  const minStart = mk?.gold ? mk.open : RANGE_MIN_START;
+  const maxEnd = mk?.gold ? mk.tradeEnd : RANGE_MAX_END;
   const tr = merged.tracking && typeof merged.tracking === "object" ? merged.tracking : {};
   const kind = String(tr.kind).toLowerCase();
   let from = null;
@@ -207,7 +226,7 @@ export function rangeSelection(merged, errors) {
     from = tr.from;
     to = tr.to;
   }
-  if (from !== null && (from < RANGE_MIN_START || to > RANGE_MAX_END)) errors.push(`the range must lie between ${RANGE_MIN_START} and ${RANGE_MAX_END}`);
+  if (from !== null && (from < minStart || to > maxEnd)) errors.push(`the range must lie between ${minStart} and ${maxEnd}${mk?.gold ? " (your trading window, UTC)" : ""}`);
   const basis = String(merged.basis).toLowerCase();
   if (!BASES.includes(basis)) errors.push(`options.basis must be ${BASES.join(", ")}`);
   return { kind, from, to, basis, single: ["close", "open", "high", "low"].includes(basis) };
@@ -217,12 +236,12 @@ export function rangeSelection(merged, errors) {
  * The range of a chart from its 1-min bars (object hh:mm -> [o, h, l, c, v]) over [from, to); null when the window has
  * no bars. heikin: drawn from Heikin Ashi candles (tf = the candle size for time tracking), warmed up on prevBars.
  */
-export function buildRange(bars, prevBars, { kind, from, to, basis, single }, heikin, tf) {
+export function buildRange(bars, prevBars, { kind, from, to, basis, single }, heikin, tf, mk = null) {
   let rows = [];
   if (heikin) {
-    rows = haRangeBars(prevBars, bars, { kind, from, to, tf: kind === "candle" ? toMin(to) - toMin(from) : tf });
+    rows = haRangeBars(prevBars, bars, { kind, from, to, tf: kind === "candle" ? toMin(to) - toMin(from) : tf }, mk);
   } else {
-    for (const hhmm of minutesBetween(from, "15:29")) {
+    for (const hhmm of minutesBetween(from, mk?.dataEnd ?? "15:29")) {
       if (hhmm >= to) break;
       const b = bars?.[hhmm];
       if (b) rows.push(b);

@@ -170,7 +170,7 @@ const RANGE_JOBS = {
 const startRangeJob = (key) => async (req, res) => {
   try {
     const input = backtestService.validateBacktestInput(req.body);
-    RANGE_JOBS[key].validate(input.options);
+    RANGE_JOBS[key].validate(input.options, input.mk);
     await assertMarketAllowed(input, key, req, BACKTEST_STRATEGIES);
     await assertDataRange(input);
     // the Dhan client id is the owner: one running range job per account (Cloudflare runs: one per admin)

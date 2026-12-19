@@ -261,7 +261,7 @@ export const startMyBacktestJob = async (req, res) => {
     const gold = !!req.body?.market && String(req.body.market).toLowerCase() !== "nifty";
     const creds = useCf || gold ? { dataSource: "cloudflare" } : await service.getPlatformDhanCredentials();
     const input = validateBacktestInput({ ...creds, fromDate: date, toDate, includeEvents: false, options: req.body?.options, market: req.body?.market, marketSettings: req.body?.marketSettings });
-    RANGE_VALIDATORS[key](input.options);
+    RANGE_VALIDATORS[key](input.options, input.mk);
     await assertMarketAllowed(input, key, req, BACKTEST_STRATEGIES);
     if (input.mk.gold) await assertForexRange(input);
     else if (useCf) await assertCloudflareRange(input.fromDate, input.toDate);
