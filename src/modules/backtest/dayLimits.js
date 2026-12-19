@@ -59,7 +59,7 @@ const realized = (rules, leg) => (rules.limitUnit === "points" ? leg.pts : leg.p
 /** combined CE + PE result so far today (realized + running), in the limit unit */
 export const dayTotal = (rules, legs) => realized(rules, legs.CE) + realized(rules, legs.PE) + running(rules, legs.CE) + running(rules, legs.PE);
 
-export const limitLabel = (rules, v) => (rules.limitUnit === "points" ? `${v} pts` : `Rs ${v}`);
+export const limitLabel = (rules, v) => (rules.limitUnit === "points" ? `${v} pts` : rules.moneySymbol ? `${rules.moneySymbol}${v}` : `Rs ${v}`);
 
 /** null, or { kind, reason } when the combined result has reached the day target / day SL */
 export function limitHit(rules, legs) {
@@ -85,7 +85,7 @@ export function limitLevels(rules, legs, leg) {
 
 /** rules -> the params block fields */
 export function limitParams(rules) {
-  const word = rules.limitUnit === "points" ? "points" : "rupees";
+  const word = rules.limitUnit === "points" ? "points" : rules.moneySymbol === "$" ? "dollars" : "rupees";
   return {
     limitUnit: rules.limitUnit,
     dayTargetLimit: rules.dayTarget === null ? false : `${rules.dayTarget} ${word}`,

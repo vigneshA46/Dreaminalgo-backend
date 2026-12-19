@@ -18,8 +18,9 @@
  *   - no entries from 15:14, open trades squared off at 15:14
  */
 
-import { BacktestError, round, minutesBetween, LOTSIZE, TRADE_END } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { BacktestError, round, minutesBetween } from "./backtest.service.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { optionMarkers } from "./charts.js";
 import { parseDayLimits, limitHit, limitLevels, limitParams } from "./dayLimits.js";
 
@@ -145,15 +146,16 @@ export function rsiSeries(closes, n = RSI_PERIOD) {
 }
 
 /** candles of one day's 1-min bars, aligned to 09:15 */
-function buildCandles(bars, tf) {
+function buildCandles(bars, tf, open = "09:15", last = "15:29") {
   const out = [];
-  for (const hhmm of minutesBetween("09:15", "15:29")) {
+  const o = toMin(open);
+  for (const hhmm of minutesBetween(open, last)) {
     const b = bars?.[hhmm];
     if (!b) continue;
-    const k = Math.floor((toMin(hhmm) - 555) / tf);
+    const k = Math.floor((toMin(hhmm) - o) / tf);
     let c = out[out.length - 1];
     if (!c || c.k !== k) {
-      c = { k, time: toHHMM(555 + k * tf), end: toHHMM(555 + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
+      c = { k, time: toHHMM(o + k * tf), end: toHHMM(o + (k + 1) * tf), open: b[0], high: b[1], low: b[2], close: b[3] };
       out.push(c);
     } else {
       c.high = Math.max(c.high, b[1]);
@@ -170,6 +172,7 @@ function buildCandles(bars, tf) {
 
 export class RsiEmaDaySim {
   static needsIndex = true;
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
 
   constructor(day, data, prev, index, ctx = {}) {
     this.day = day;
@@ -177,6 +180,12 @@ export class RsiEmaDaySim {
     this.prev = prev;
     this.index = index || {};
     this.rules = rsiEmaRules(ctx.options);
+    this.mk = ctx.market || NIFTY_MARKET;
+    this.name = this.mk.gold ? "Gold" : "NIFTY";
+    this.lots = this.mk.lots ?? 1;
+    this.rules.lotSize = this.mk.lotSize; // the day limits turn money into points with it
+    if (this.mk.gold) this.rules = { ...this.rules, lotSize: this.mk.lotSize, moneySymbol: "$", strikeMode: "offset" };
+    this.selectTime = this.mk.open; // its close is the LTP at the select minute
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
     this.trades = [];
     this.events = [];
@@ -189,7 +198,7 @@ export class RsiEmaDaySim {
 
   initLeg(name) {
     return {
-      name, strike: null, position: false, entryPrice: null, entryTime: null, entryReason: null, entrySignal: null, lot: 1,
+      name, strike: null, position: false, entryPrice: null, entryTime: null, entryReason: null, entrySignal: null, lot: this.lots,
       pnl: 0, pts: 0, ltp: 0, strikesUsed: [], firstLevels: null, pendingEntry: null,
       armed: false, series: null, rows: [], candleAt: new Map(),
     };
@@ -216,7 +225,7 @@ export class RsiEmaDaySim {
     const { ltpMode, ltpValue } = this.rules;
     const rows = [];
     for (const strike of this.data[side].keys()) {
-      const px = this.closeAt(this.data[side].get(strike), SELECT_TIME);
+      const px = this.closeAt(this.data[side].get(strike), this.selectTime);
       if (px) rows.push([strike, px]);
     }
     const pool = ltpMode === "above" ? rows.filter((x) => x[1] >= ltpValue) : ltpMode === "below" ? rows.filter((x) => x[1] <= ltpValue) : rows;
@@ -227,15 +236,17 @@ export class RsiEmaDaySim {
 
   setup() {
     const r = this.rules;
-    if (r.strikeMode === "ltp") {
+    if (this.mk.gold) {
+      for (const side of ["CE", "PE"]) this.legs[side].strike = this.data[side].keys().next().value; // the one gold series
+    } else if (r.strikeMode === "ltp") {
       for (const side of ["CE", "PE"]) {
         const strike = this.pickByLtp(side);
-        if (strike === null) return `no ${side} strike with a premium ${r.ltpMode === "nearest" ? "near" : r.ltpMode} ${r.ltpValue} at ${SELECT_TIME}`;
+        if (strike === null) return `no ${side} strike with a premium ${r.ltpMode === "nearest" ? "near" : r.ltpMode} ${r.ltpValue} at ${this.selectTime}`;
         this.legs[side].strike = strike;
       }
     } else {
-      const nifty = this.index?.[SELECT_TIME]?.[3] ?? this.data.spot?.[SELECT_TIME];
-      if (!nifty) return `no NIFTY price at ${SELECT_TIME} to pick the ATM strike`;
+      const nifty = this.index?.[this.selectTime]?.[3] ?? this.data.spot?.[this.selectTime];
+      if (!nifty) return `no NIFTY price at ${this.selectTime} to pick the ATM strike`;
       this.atm = Math.round(nifty / STEP) * STEP;
       this.legs.CE.strike = this.atm - r.strikeOffset * STEP;
       this.legs.PE.strike = this.atm + r.strikeOffset * STEP;
@@ -246,12 +257,12 @@ export class RsiEmaDaySim {
       const bars = this.data[side].get(leg.strike);
       if (!bars) return `no ${side} ${leg.strike} data today`;
       leg.strikesUsed.push(leg.strike);
-      leg.ltp = this.closeAt(bars, SELECT_TIME) ?? 0;
+      leg.ltp = this.closeAt(bars, this.selectTime) ?? 0;
       leg.selectLtp = leg.ltp ? round(leg.ltp) : null;
 
       // one unbroken series: previous day of the same strike, then today
-      const histCandles = buildCandles(this.prev?.[side]?.get(leg.strike), tf);
-      const todayCandles = buildCandles(bars, tf);
+      const histCandles = buildCandles(this.prev?.[side]?.get(leg.strike), tf, this.mk.open, this.mk.dataEnd);
+      const todayCandles = buildCandles(bars, tf, this.mk.open, this.mk.dataEnd);
       const all = [...histCandles, ...todayCandles];
       const closes = all.map((c) => c.close);
       const ema9 = emaSeries(closes, FAST);
@@ -268,7 +279,7 @@ export class RsiEmaDaySim {
       if (!base) {
         this.log("WARN", `${side} ${leg.strike}: no previous-day candles, EMA / RSI start fresh today (RSI needs ${RSI_PERIOD} candles)`, { side });
       }
-      this.log("SELECT", `${side} ${leg.strike} (${this.strikeText}) | 09:15 close ${leg.selectLtp ?? "-"} | ${base} previous-day candles`, { side, strike: leg.strike });
+      this.log("SELECT", `${side} ${leg.strike} (${this.strikeText}) | ${this.selectTime} close ${leg.selectLtp ?? "-"} | ${base} previous-day candles`, { side, strike: leg.strike });
     }
     return null;
   }
@@ -277,7 +288,7 @@ export class RsiEmaDaySim {
 
   canEnter() {
     const r = this.rules;
-    return !this.dayClosed && this.now < TRADE_END && (r.maxTrades === null || this.tradeCount < r.maxTrades);
+    return !this.dayClosed && this.now < this.mk.tradeEnd && (r.maxTrades === null || this.tradeCount < r.maxTrades);
   }
 
   enterPosition(leg, price, signal) {
@@ -293,7 +304,8 @@ export class RsiEmaDaySim {
 
   exitPosition(leg, price, reason, kind) {
     const pts = price - leg.entryPrice;
-    const pnl = pts * LOTSIZE * leg.lot;
+    const cost = spreadCost(this.mk, leg.lot); // the broker's spread, once per trade (0 when off)
+    const pnl = pts * this.mk.lotSize * leg.lot - cost;
     leg.pnl += pnl;
     leg.pts += pts;
     this.trades.push({
@@ -301,7 +313,7 @@ export class RsiEmaDaySim {
       strike: leg.strike,
       strikeType: this.strikeText,
       lot: leg.lot,
-      quantity: leg.lot * LOTSIZE,
+      quantity: leg.lot * this.mk.lotSize,
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -311,6 +323,7 @@ export class RsiEmaDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(pts),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(leg.pnl),
       signal: { ema9: leg.entrySignal.ema9, ema21: leg.entrySignal.ema21, rsi: leg.entrySignal.rsi },
@@ -369,8 +382,8 @@ export class RsiEmaDaySim {
 
   onTick(leg, price, first = false) {
     leg.ltp = price;
-    if (this.now >= TRADE_END) {
-      this.squareOffAll(`TIME EXIT ${TRADE_END}`);
+    if (this.now >= this.mk.tradeEnd) {
+      this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
       return;
     }
     if (first) this.fillPending(leg, price);
@@ -424,20 +437,20 @@ export class RsiEmaDaySim {
   // ---------- day ----------
 
   run() {
-    this.now = "09:16";
+    this.now = this.mk.select;
     const err = this.setup();
     if (err) return err;
 
-    for (const m of minutesBetween("09:16", "15:29")) {
+    for (const m of minutesBetween(this.mk.select, this.mk.dataEnd)) {
       this.now = m;
-      if (toMin(m) >= toMin(TRADE_END)) {
+      if (toMin(m) >= toMin(this.mk.tradeEnd)) {
         // time exit: every open trade closes at its OWN first price of this minute
         for (const side of ["CE", "PE"]) {
           const leg = this.legs[side];
           const bar = this.data[side].get(leg.strike)?.[m];
           if (bar) leg.ltp = bar[0];
         }
-        this.squareOffAll(`TIME EXIT ${TRADE_END}`);
+        this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
         break;
       }
       for (const side of ["CE", "PE"]) {
@@ -451,7 +464,7 @@ export class RsiEmaDaySim {
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${TRADE_END}`);
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.mk.tradeEnd}`);
     return null;
   }
 
@@ -493,13 +506,15 @@ export class RsiEmaDaySim {
 
 export async function runNiftyRsiEmaCrossoverBacktest(input) {
   const rules = rsiEmaRules(input.options); // bad settings -> 400 before any data is loaded
-  const unitWord = rules.limitUnit === "points" ? "points" : "rupees";
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const unitWord = rules.limitUnit === "points" ? "points" : mk.gold ? "dollars" : "rupees";
 
   const assemble = (run) => {
     for (const d of run.days.filter((x) => x.status === "ok")) {
       if (input.slim) delete d.indicatorRows;
     }
-    const sum = summarize(run.days, 1);
+    const sum = summarize(run.days, mk.lots ?? 1, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -518,10 +533,10 @@ export async function runNiftyRsiEmaCrossoverBacktest(input) {
         const of = (k) => trades.filter((t) => t.exitType === k);
         analysis.push(`${trades.length} trades: ${of("TARGET").length} hit the trade target (net ${net(of("TARGET"))}), ${of("SL").length} the trade SL (net ${net(of("SL"))}), ` +
           `${of("DAY_TARGET").length} the day target (net ${net(of("DAY_TARGET"))}), ${of("DAY_SL").length} the day SL (net ${net(of("DAY_SL"))}), ` +
-          `${of("FORCE").length} closed at ${TRADE_END} (net ${net(of("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}. Total ${summary.points} points.`);
+          `${of("FORCE").length} closed at ${mk.tradeEnd} (net ${net(of("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}. Total ${summary.points} points.`);
         const ce = trades.filter((t) => t.side === "CE");
         const pe = trades.filter((t) => t.side === "PE");
-        analysis.push(`CE: ${ce.length} trades, net ${net(ce)}. PE: ${pe.length} trades, net ${net(pe)}.`);
+        analysis.push(`${mk.gold ? "BUY" : "CE"}: ${ce.length} trades, net ${net(ce)}. ${mk.gold ? "SELL" : "PE"}: ${pe.length} trades, net ${net(pe)}.`);
         if (rules.dayTarget !== null || rules.daySl !== null) {
           analysis.push(`Day limits (${unitWord}): ${summary.dayLimits.target} day(s) ended on the day target, ${summary.dayLimits.loss} on the day SL.`);
         }
@@ -534,11 +549,12 @@ export async function runNiftyRsiEmaCrossoverBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: 1,
+        lotSize: mk.lotSize,
+        lots: mk.lots ?? 1,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         candleMinutes: rules.timeframe,
         strike:
-          rules.strikeMode === "ltp"
+          mk.gold ? "not used (gold has no strikes)" : rules.strikeMode === "ltp"
             ? `at 09:16 the strike whose premium (09:15 close) is ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}, CE and PE each their own, fixed all day`
             : `${strikeLabel(rules.strikeOffset)} from the NIFTY ${SELECT_TIME} close (nearest ${STEP}), fixed all day`,
         indicators: `EMA ${FAST}, EMA ${SLOW} and RSI ${RSI_PERIOD} on the option's own ${rules.timeframe}-min candles, warmed up on the previous trading day`,
@@ -547,7 +563,7 @@ export async function runNiftyRsiEmaCrossoverBacktest(input) {
         tradeSlPoints: rules.tradeSl === null ? false : rules.tradeSl,
         maxTradesPerDay: rules.maxTrades === null ? false : rules.maxTrades,
         ...limitParams(rules),
-        tradeEnd: TRADE_END,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

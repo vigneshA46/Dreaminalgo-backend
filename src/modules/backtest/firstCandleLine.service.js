@@ -23,8 +23,9 @@
  *   - 15:20: open trades are closed, no entries from then on.
  */
 
-import { BacktestError, round, minutesBetween, LOTSIZE } from "./backtest.service.js";
-import { runDays, summarize, inr } from "./backtestRunner.js";
+import { BacktestError, round, minutesBetween } from "./backtest.service.js";
+import { runDays, summarize } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { aggregateBars, optionMarkers } from "./charts.js";
 
 const DAY_END = "15:20";
@@ -169,9 +170,16 @@ export const validateFirstCandleLineOptions = (options) => {
 export class FirstCandleLineDaySim {
   static needsPrev = false;
   static needsIndex = true;
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
 
   constructor(day, data, prev, index, ctx = {}) {
     this.day = day;
+    this.mk = ctx.market || NIFTY_MARKET;
+    this.name = this.mk.gold ? "Gold" : "NIFTY";
+    this.open = toMin(this.mk.open);
+    this.dayEnd = this.mk.gold ? this.mk.tradeEnd : DAY_END;
+    // gold: every "lot" of the ladder is your lot size (Gold settings)
+    this.unitQty = this.mk.lotSize * (this.mk.gold ? this.mk.lots : 1);
     this.data = data; // nearest-expiry option bars, today
     this.index = index || {};
     this.rules = lineRules(ctx.options);
@@ -227,7 +235,7 @@ export class FirstCandleLineDaySim {
     const { ltpMode, ltpValue } = this.rules;
     const rows = [];
     for (const strike of this.data[side].keys()) {
-      const c = this.candleOf(this.data[side].get(strike), 555, 555 + tf);
+      const c = this.candleOf(this.data[side].get(strike), this.open, this.open + tf);
       if (c && c.c > 0) rows.push([strike, c.c]);
     }
     const pool = ltpMode === "above" ? rows.filter((x) => x[1] >= ltpValue) : ltpMode === "below" ? rows.filter((x) => x[1] <= ltpValue) : rows;
@@ -238,16 +246,18 @@ export class FirstCandleLineDaySim {
 
   setup() {
     const tf = this.rules.timeframe;
-    const first = this.candleOf(this.index, 555, 555 + tf);
+    const first = this.candleOf(this.index, this.open, this.open + tf);
     let niftyClose = first?.c ?? null;
     if (niftyClose === null) {
-      for (let x = 555 + tf - 1; x >= 555 && niftyClose === null; x--) niftyClose = this.data.spot?.[toHHMM(x)] ?? null;
+      for (let x = this.open + tf - 1; x >= this.open && niftyClose === null; x--) niftyClose = this.data.spot?.[toHHMM(x)] ?? null;
     }
-    if (niftyClose === null) return "no NIFTY data for the first candle";
+    if (niftyClose === null) return `no ${this.name} data for the first candle`;
     this.atm = Math.round(niftyClose / STEP) * STEP;
     this.niftyClose = round(niftyClose, 2);
     const n = this.rules.strikeOffset;
-    if (this.rules.strikeMode === "ltp") {
+    if (this.mk.gold) {
+      for (const side of ["CE", "PE"]) this.legs[side].strike = this.data[side].keys().next().value; // the one gold series
+    } else if (this.rules.strikeMode === "ltp") {
       for (const side of ["CE", "PE"]) {
         const pick = this.pickByLtp(side);
         if (!pick) return `no ${side} strike with a premium ${this.rules.ltpMode === "nearest" ? "near" : this.rules.ltpMode} ${this.rules.ltpValue} in the first candle`;
@@ -259,21 +269,21 @@ export class FirstCandleLineDaySim {
     }
     for (const side of ["CE", "PE"]) {
       const leg = this.legs[side];
-      const c = this.candleOf(this.data[side].get(leg.strike), 555, 555 + tf);
+      const c = this.candleOf(this.data[side].get(leg.strike), this.open, this.open + tf);
       if (!c) return `no ${side} ${leg.strike} data in the first candle`;
       leg.line = round(c.c, 2);
       leg.ltp = c.c;
       leg.strikesUsed.push(leg.strike);
       this.log("LEVELS", `${side} ${leg.strike} reference line ${leg.line} (close of its first ${tf}-min candle)`, { side, strike: leg.strike, line: leg.line });
     }
-    this.log("SELECT", `NIFTY first ${tf}-min candle closed ${this.niftyClose} -> ATM ${this.atm}; ${this.strikeText}: CE ${this.legs.CE.strike} / PE ${this.legs.PE.strike}`);
+    this.log("SELECT", `${this.name} first ${tf}-min candle closed ${this.niftyClose} -> ATM ${this.atm}; ${this.strikeText}: CE ${this.legs.CE.strike} / PE ${this.legs.PE.strike}`);
     return null;
   }
 
   // ---------- money ----------
 
   unitsOf(leg, price) {
-    return this.rules.limitUnit === "points" ? price - leg.entryPrice : (price - leg.entryPrice) * LOTSIZE * leg.entryLot;
+    return this.rules.limitUnit === "points" ? price - leg.entryPrice : (price - leg.entryPrice) * this.unitQty * leg.entryLot;
   }
 
   running(leg) {
@@ -299,8 +309,8 @@ export class FirstCandleLineDaySim {
     leg.entryLot = leg.lot;
     const tt = this.rules.tradeTarget;
     if (tt) {
-      const base = tt.unit === "points" ? tt.value * LOTSIZE * leg.entryLot : tt.value;
-      leg.targetPrice = price + (base + (tt.kind === "recover" ? leg.carried : 0)) / (LOTSIZE * leg.entryLot);
+      const base = tt.unit === "points" ? tt.value * this.unitQty * leg.entryLot : tt.value;
+      leg.targetPrice = price + (base + (tt.kind === "recover" ? leg.carried : 0)) / (this.unitQty * leg.entryLot);
     }
     leg.maxLot = Math.max(leg.maxLot, leg.entryLot);
     leg.entrySignal = signal;
@@ -313,7 +323,8 @@ export class FirstCandleLineDaySim {
 
   exitPosition(leg, price, reason, kind) {
     const pts = price - leg.entryPrice;
-    const pnl = pts * LOTSIZE * leg.entryLot;
+    const cost = spreadCost(this.mk, leg.entryLot * (this.mk.gold ? this.mk.lots : 1)); // the broker's spread, once per trade (0 when off)
+    const pnl = pts * this.unitQty * leg.entryLot - cost;
     leg.pnl += pnl;
     leg.pts += pts;
     this.trades.push({
@@ -321,7 +332,7 @@ export class FirstCandleLineDaySim {
       strike: leg.strike,
       strikeType: this.strikeText,
       lot: leg.entryLot,
-      quantity: leg.entryLot * LOTSIZE,
+      quantity: leg.entryLot * this.unitQty,
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -332,6 +343,7 @@ export class FirstCandleLineDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(pts),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(leg.pnl),
       signal: { close: leg.entrySignal.close, avg: leg.entrySignal.avg, line: leg.line },
@@ -410,7 +422,7 @@ export class FirstCandleLineDaySim {
   fillPending(leg, price) {
     if (leg.pendingExit && leg.position) this.exitPosition(leg, price, leg.pendingExit.reason, "SL");
     leg.pendingExit = null;
-    if (leg.pendingEntry && !leg.position && !this.dayClosed && this.now < DAY_END) {
+    if (leg.pendingEntry && !leg.position && !this.dayClosed && this.now < this.dayEnd) {
       if (this.rules.slType === "tick" && price <= leg.line) {
         this.log("SKIP", `${leg.name} entry skipped: price ${price.toFixed(2)} is already at or below the line ${leg.line}`, { side: leg.name });
       } else {
@@ -422,7 +434,7 @@ export class FirstCandleLineDaySim {
 
   /** point entry: may this leg take a fresh tick entry now? */
   watching(leg) {
-    return this.rules.pointEntry !== null && !leg.position && !this.dayClosed && this.now < DAY_END
+    return this.rules.pointEntry !== null && !leg.position && !this.dayClosed && this.now < this.dayEnd
       && (this.rules.reentry || leg.trades === 0) && (!this.rules.rearm || leg.armed);
   }
 
@@ -438,8 +450,8 @@ export class FirstCandleLineDaySim {
 
   onTick(leg, price, first = false) {
     leg.ltp = price;
-    if (this.now >= DAY_END) {
-      this.squareOffAll(`TIME EXIT ${DAY_END}`);
+    if (this.now >= this.dayEnd) {
+      this.squareOffAll(`TIME EXIT ${this.dayEnd}`);
       return;
     }
     if (first) this.fillPending(leg, price);
@@ -464,7 +476,7 @@ export class FirstCandleLineDaySim {
     if (leg.targetPrice !== null) out.push(leg.targetPrice);
     const other = this.legs[leg.name === "CE" ? "PE" : "CE"];
     const rest = this.realized(this.legs.CE) + this.realized(this.legs.PE) + this.running(other);
-    const f = this.rules.limitUnit === "points" ? 1 : LOTSIZE * leg.entryLot;
+    const f = this.rules.limitUnit === "points" ? 1 : this.unitQty * leg.entryLot;
     if (this.rules.dayTarget !== null) out.push(leg.entryPrice + (this.rules.dayTarget - rest) / f);
     if (this.rules.daySl !== null) out.push(leg.entryPrice + (-this.rules.daySl - rest) / f);
     return out;
@@ -502,23 +514,23 @@ export class FirstCandleLineDaySim {
     const err = this.setup();
     if (err) return err;
     const tf = this.rules.timeframe;
-    const firstEnd = 555 + tf;
+    const firstEnd = this.open + tf;
 
-    for (const m of minutesBetween(toHHMM(firstEnd), "15:29")) {
+    for (const m of minutesBetween(toHHMM(firstEnd), this.mk.dataEnd)) {
       this.now = m;
       const end = toMin(m);
-      if (end >= toMin(DAY_END)) {
+      if (end >= toMin(this.dayEnd)) {
         // time exit: every open trade closes at its OWN first price of this minute
         for (const side of ["CE", "PE"]) {
           const leg = this.legs[side];
           const bar = this.data[side].get(leg.strike)?.[m];
           if (bar) leg.ltp = bar[0];
         }
-        this.squareOffAll(`TIME EXIT ${DAY_END}`);
+        this.squareOffAll(`TIME EXIT ${this.dayEnd}`);
         break;
       }
       // a candle closes here (not the first one: it only marks the line)
-      if (end < toMin(DAY_END) && end > firstEnd && (end - 555) % tf === 0) {
+      if (end < toMin(this.dayEnd) && end > firstEnd && (end - this.open) % tf === 0) {
         for (const side of ["CE", "PE"]) this.evaluateCandle(this.legs[side], end);
       }
       for (const side of ["CE", "PE"]) {
@@ -530,7 +542,7 @@ export class FirstCandleLineDaySim {
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${DAY_END}`);
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.dayEnd}`);
     return null;
   }
 
@@ -550,7 +562,7 @@ export class FirstCandleLineDaySim {
           title: `${side} ${leg.strike} · ${tf}-min · reference line`,
           subtitle: `line ${leg.line} = close of the first ${tf}-min candle`,
           tf,
-          candles: aggregateBars(this.data[side].get(leg.strike), tf),
+          candles: aggregateBars(this.data[side].get(leg.strike), tf, this.mk.open, this.mk.dataEnd),
           lines: [],
           levels: [{ name: `Line ${leg.line}`, value: leg.line, color: "#7048e8", dash: "6 4" }],
           markers: optionMarkers(this.trades.filter((t) => t.side === side)),
@@ -562,11 +574,14 @@ export class FirstCandleLineDaySim {
 
 export async function runNiftyFirstCandleLineBacktest(input) {
   const rules = lineRules(input.options); // bad settings -> 400 before any data is loaded
-  const unitWord = rules.limitUnit === "points" ? "points" : "rupees";
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const dayEnd = mk.gold ? mk.tradeEnd : DAY_END;
+  const unitWord = rules.limitUnit === "points" ? "points" : mk.gold ? "dollars" : "rupees";
   const lim = (v) => (rules.limitUnit === "points" ? `${v} points` : inr(v));
 
   const assemble = (run) => {
-    const sum = summarize(run.days, 1);
+    const sum = summarize(run.days, 1, mk);
     let summary = null;
     let analysis = ["No traded days in this range."];
     if (sum) {
@@ -595,7 +610,7 @@ export async function runNiftyFirstCandleLineBacktest(input) {
         const of = (k) => trades.filter((t) => t.exitType === k);
         analysis.push(`${trades.length} trades: ${of("SL").length} stopped on the ${rules.slType === "close" ? "candle close" : "tick"} below the line (net ${net(of("SL"))}), ` +
           `${of("TARGET").length} on the trade target (net ${net(of("TARGET"))}), ${of("DAY_TARGET").length} on the day target (net ${net(of("DAY_TARGET"))}), ${of("DAY_SL").length} on the day SL (net ${net(of("DAY_SL"))}), ` +
-          `${of("FORCE").length} closed at ${DAY_END} (net ${net(of("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+          `${of("FORCE").length} closed at ${dayEnd} (net ${net(of("FORCE"))}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         analysis.push(`Lots per trade ${rules.startLot}${rules.lotIncrease !== null ? `, +${rules.lotIncrease} after ${rules.lotIncreaseEvery === 1 ? "every losing stop" : `every ${rules.lotIncreaseEvery} consecutive losing stops`}` : ""}${rules.tradeTarget ? `, back to ${rules.resetLot} after a trade target` : ""}: up to ${summary.maxLot} lots were used. Total ${summary.points} points over all trades.`);
         if (rules.dayTarget !== null || rules.daySl !== null) {
           analysis.push(`Day limits (${unitWord}): ${summary.dayLimits.target} day(s) ended at the ${rules.dayTarget === null ? "(off)" : `+${lim(rules.dayTarget)}`} target, ${summary.dayLimits.loss} at the ${rules.daySl === null ? "(off)" : `-${lim(rules.daySl)}`} SL.`);
@@ -609,12 +624,13 @@ export async function runNiftyFirstCandleLineBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: `start ${rules.startLot}${rules.lotIncrease !== null ? `; +${rules.lotIncrease} after ${rules.lotIncreaseEvery === 1 ? "each losing stop" : `every ${rules.lotIncreaseEvery} consecutive losing stops`}` : "; no increase"}${rules.tradeTarget ? `; reset to ${rules.resetLot} after a trade target` : ""} (CE and PE separately)`,
+        lotSize: mk.lotSize,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        lots: `start ${rules.startLot}${rules.lotIncrease !== null ? `; +${rules.lotIncrease} after ${rules.lotIncreaseEvery === 1 ? "each losing stop" : `every ${rules.lotIncreaseEvery} consecutive losing stops`}` : "; no increase"}${rules.tradeTarget ? `; reset to ${rules.resetLot} after a trade target` : ""} (${mk.gold ? "BUY and SELL" : "CE and PE"} separately)`,
         reentry: !rules.reentry ? "off (one trade per side per day)" : rules.rearm ? "allowed after the price closes back at or below the line" : "allowed",
         tradeTarget: rules.tradeTarget ? `${rules.tradeTarget.kind === "recover" ? "recover earlier losses + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "rupees"}` : false,
         candleMinutes: rules.timeframe,
-        strike: rules.strikeMode === "ltp"
+        strike: mk.gold ? "not used (gold has no strikes)" : rules.strikeMode === "ltp"
           ? `strike whose premium at the close of its first ${rules.timeframe}-min candle is ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}`
           : `${strikeLabel(rules.strikeOffset)} from the close of the first ${rules.timeframe}-min NIFTY candle (nearest ${STEP})`,
         line: `close of each option's first ${rules.timeframe}-min candle`,
@@ -627,7 +643,7 @@ export async function runNiftyFirstCandleLineBacktest(input) {
         daySlLimit: rules.daySl === null ? false : `${rules.daySl} ${unitWord}`,
         // rupee limits are also given in the standard fields so the analysis can draw them
         ...(rules.limitUnit === "rupees" ? { dayTarget: rules.dayTarget ?? undefined, dayMaxLoss: rules.daySl === null ? undefined : -rules.daySl } : {}),
-        tradeEnd: DAY_END,
+        tradeEnd: dayEnd,
       },
       summary,
       analysis,

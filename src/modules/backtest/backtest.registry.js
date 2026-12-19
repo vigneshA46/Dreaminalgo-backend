@@ -117,6 +117,7 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY ATM CE + PE. range = prev-day (H − L) × 26.11%, buy above = open + range, targets up to T11. " +
       "5-min close above buy above → 1 lot. Exit: the Supertrend (10, 3) of the option's 5-min chart turning sell (square off 15:14), plus an optional buffer exit on a tick a set number of points below the entry level and max trades per day and no-entry time ranges. Optional day MTM target / day SL (points or rupees) and an option-gap shift of every level.",
     run: runNiftyOptionLevelBreakoutBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_hourly_range_touch: {
     title: "nifty_hourly_range_touch",
@@ -151,18 +152,21 @@ export const BACKTEST_STRATEGIES = {
     title: "nifty_first_candle_line_option_buying",
     description: "NIFTY option buying on 1-minute data (timeframe is an input). The first NIFTY candle's close gives ATM (shifted by the strike input) for both CE and PE, traded independently. The close of each option's first candle is its reference line. A candle closing above the line with the average price above the line and below the close buys; the entry fills at the next candle. Exit on a candle close below the line (or a tick down to the line, your choice); re-entries can be switched off. Inputs also cover the strike (ATM / ITM / OTM or by premium), starting lot, lot increase after losing stops, an optional trade target (fixed or recovering earlier losses) and the lot after a target. Day target / day SL can be switched on or off (points or rupees, default +8 points); all trades close at 15:20.",
     run: runNiftyFirstCandleLineBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_rsi_ema_crossover_option_buying: {
     title: "nifty_rsi_ema_crossover_option_buying",
     description:
       "NIFTY option buying, CE and PE traded independently on their own charts. At 09:16 the strike is chosen by LTP (nearest 180 by default; above / below / ATM / ITM are options). EMA 9 and EMA 21 plus RSI 14 on each option's candles (timeframe is an input): after a fresh EMA 9 over EMA 21 crossover, a candle close with RSI above 50 buys 1 lot, before the reverse crossover; one entry per crossover. Per-trade target / SL in points (default 20 / 20), trades per day, day MTM target / SL (points or rupees); all trades close at 15:14.",
     run: runNiftyRsiEmaCrossoverBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_range_lines_option_selling: {
     title: "nifty_range_lines_option_selling",
     description:
       "NIFTY option SELLING. The 5-min NIFTY candle 09:55-10:00 gives a top line (larger of open / close), a bottom line and the ATM; CE = ATM - 400 and PE = ATM + 400 (strike is an input). From 10:01 an index candle (timeframe is an input) closing above the top line (average between the line and the close) sells PE, closing below the bottom line sells CE; bought back when the index closes back over its line. Profit lock: nothing until the price falls 30 points, then SL locks 15 points and both trail in steps of 10. Day target 38 points (points or rupees, day SL optional).",
     run: runNiftyRangeLinesSellingBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_hourly_open_close_touch: {
     title: "nifty_hourly_open_close_touch",
@@ -177,6 +181,7 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY CE + PE, each side one strike priced at or just above 200 at 09:30. Latest bearish 15-min candle marks its high; a tick above high + 4 buys 1 lot, " +
       "SL = low of that 15-min candle, then trail on the low − 2 of each completed 5-min Heikin Ashi candle. A fresh bearish candle is needed after every exit. Square off 15:14.",
     run: runNiftyBearishBreakoutOptionBuyingBacktest,
+    markets: ["nifty", "xauusd"],
   },
   nifty_hull_ma_option_buying: {
     title: "nifty_hull_ma_option_buying",
@@ -224,5 +229,6 @@ export const BACKTEST_STRATEGIES = {
       "NIFTY ATM CE + PE, each on its own chart. Levels from a one-year NIFTY daily volatility (average + 1 SD of the log returns) times the option's 09:15 open; only BUY ABOVE (0.2611 of the 1SD range) trades. " +
       "Entry on a tick through BUY ABOVE + 8 or a 5-min close above it, with the option's Supertrend (10, 3) bullish. Exits: Supertrend bearish on a 5-min close, 15:14, and an optional buffer exit on a tick a set number of points below the entry level. Optional max trades per day and no-entry time ranges. 1 lot, re-entries allowed; optional day MTM target / day SL (points or rupees) and an option-gap shift of every level.",
     run: runNiftySdFibBuyAboveStBacktest,
+    markets: ["nifty", "xauusd"],
   },
 };

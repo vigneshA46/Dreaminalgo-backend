@@ -23,8 +23,9 @@
  *   - no target, no profit / loss limit, everything squared off at 15:14.
  */
 
-import { round, minutesBetween, LOTSIZE, TRADE_END } from "./backtest.service.js";
-import { runDays, summarize, inr, validateSkipWeekdays } from "./backtestRunner.js";
+import { round, minutesBetween } from "./backtest.service.js";
+import { runDays, summarize, validateSkipWeekdays } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { cleanCandles, optionMarkers } from "./charts.js";
 
 // =========================
@@ -47,16 +48,25 @@ const toMin = (hhmm) => {
   return h * 60 + m;
 };
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
-const bucketOf = (hhmm, size) => Math.floor((toMin(hhmm) - toMin("09:15")) / size);
-const bucketStart = (bucket, size) => toHHMM(toMin("09:15") + bucket * size);
+const bucketOf = (hhmm, size, open = "09:15") => Math.floor((toMin(hhmm) - toMin(open)) / size);
+const bucketStart = (bucket, size, open = "09:15") => toHHMM(toMin(open) + bucket * size);
 
 // =========================
 // ONE DAY SIMULATION
 // =========================
 
 class BearishBreakoutDaySim {
-  constructor(day, todayData, prevData) {
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
+
+  constructor(day, todayData, prevData, index, ctx = {}) {
     this.day = day;
+    this.mk = ctx.market || NIFTY_MARKET;
+    this.open = this.mk.open;
+    // NIFTY: strike and entries from 09:30, the minute the first 15-min candle is done; gold: 15 minutes into your window
+    this.strikeTime = this.mk.gold ? toHHMM(toMin(this.mk.open) + ENTRY_CANDLE_MIN) : STRIKE_TIME;
+    this.tradeStart = this.strikeTime;
+    this.tradeEnd = this.mk.tradeEnd;
+    this.lots = this.mk.gold ? this.mk.lots : LOTS;
     this.data = todayData;
     this.prev = prevData;   // previous trading day, same contracts: only used to warm up Heikin Ashi
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
@@ -72,7 +82,7 @@ class BearishBreakoutDaySim {
   initLeg(name) {
     return {
       name, strike: null, strikesUsed: [], firstLevels: null,
-      pnl: 0, ltp: 0, lot: LOTS,
+      pnl: 0, ltp: 0, lot: this.lots,
       c15: null, c5: null,            // candles being built
       candles15: [], ha5: [],          // completed candles (for the report)
       haPrev: null,                   // previous Heikin Ashi { open, close }
@@ -113,7 +123,7 @@ class BearishBreakoutDaySim {
       const levels = marks.map((m, i) => {
         const nextMark = marks[i + 1]?.time;
         const entry = entries.find((t) => t >= m.time);
-        const to = [nextMark, entry].filter(Boolean).sort()[0] || "15:29";
+        const to = [nextMark, entry].filter(Boolean).sort()[0] || this.mk.dataEnd;
         return { name: `entry above ${m.level}`, value: m.level, color: "#7048e8", dash: "5 4", from: m.time, to };
       });
       charts.push({
@@ -160,25 +170,28 @@ class BearishBreakoutDaySim {
       const leg = this.legs[side];
       const cands = [];
       for (const [strike, bars] of this.data[side]) {
-        const b = bars[STRIKE_TIME];
+        const b = bars[this.strikeTime];
         if (b) cands.push({ strike, price: b[0] });
       }
-      if (!cands.length) return `no ${side} strike has a price at ${STRIKE_TIME}`;
-      const above = cands.filter((c) => c.price >= TARGET_PRICE).sort((a, b) => a.price - b.price);
+      if (!cands.length) return `no ${side} strike has a price at ${this.strikeTime}`;
+      const above = cands.length && this.mk.gold ? cands : cands.filter((c) => c.price >= TARGET_PRICE).sort((a, b) => a.price - b.price);
       let pick;
       let rule;
-      if (above.length) {
+      if (this.mk.gold) {
+        pick = cands[0];
+        rule = "the one gold series";
+      } else if (above.length) {
         pick = above[0];
         rule = `lowest price at or above ${TARGET_PRICE}`;
       } else {
         pick = cands.sort((a, b) => b.price - a.price)[0];
         rule = `no strike at ${TARGET_PRICE} or above, dearest one taken`;
-        this.now = STRIKE_TIME;
-        this.log("WARN", `${side}: every strike is below ${TARGET_PRICE} at ${STRIKE_TIME}, took the dearest (${pick.strike} @ ${pick.price})`, { side });
+        this.now = this.strikeTime;
+        this.log("WARN", `${side}: every strike is below ${TARGET_PRICE} at ${this.strikeTime}, took the dearest (${pick.strike} @ ${pick.price})`, { side });
       }
       leg.strike = pick.strike;
       leg.strikesUsed.push(pick.strike);
-      this.selection[side] = { strike: pick.strike, price: round(pick.price), rule, time: STRIKE_TIME };
+      this.selection[side] = { strike: pick.strike, price: round(pick.price), rule, time: this.strikeTime };
     }
     return null;
   }
@@ -190,10 +203,10 @@ class BearishBreakoutDaySim {
     const bars = this.prev?.[leg.name]?.get(leg.strike);
     const candles = [];
     if (bars) {
-      for (const hhmm of minutesBetween("09:15", "15:29")) {
+      for (const hhmm of minutesBetween(this.open, this.mk.dataEnd)) {
         const b = bars[hhmm];
         if (!b) continue;
-        const k = bucketOf(hhmm, TRACK_CANDLE_MIN);
+        const k = bucketOf(hhmm, TRACK_CANDLE_MIN, this.open);
         const c = candles[candles.length - 1];
         if (!c || c.k !== k) candles.push({ k, open: b[0], high: b[1], low: b[2], close: b[3] });
         else {
@@ -205,7 +218,7 @@ class BearishBreakoutDaySim {
     }
     if (candles.length < MIN_WARMUP_CANDLES) {
       this.warmup[leg.name] = { candles: candles.length, used: false };
-      this.now = "09:15";
+      this.now = this.open;
       this.log("WARN", `${leg.name} ${leg.strike}: only ${candles.length} previous-day 5-min candles, Heikin Ashi starts from today's first candle ` +
         "(the first candles of the day can differ from a chart)", { side: leg.name });
       return;
@@ -280,13 +293,14 @@ class BearishBreakoutDaySim {
 
   exit(leg, price, reason, kind) {
     const p = leg.pos;
-    const pnl = (price - p.entry) * LOTSIZE * leg.lot;
+    const cost = spreadCost(this.mk, leg.lot); // the broker's spread, once per trade (0 when off)
+    const pnl = (price - p.entry) * this.mk.lotSize * leg.lot - cost;
     leg.pnl += pnl;
     this.trades.push({
       side: leg.name,
       strike: leg.strike,
       lot: leg.lot,
-      quantity: leg.lot * LOTSIZE,
+      quantity: leg.lot * this.mk.lotSize,
       entryTime: p.entryTime,
       entryPrice: round(p.entry),
       exitTime: this.now,
@@ -303,6 +317,7 @@ class BearishBreakoutDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - p.entry),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(pnl),
       sidePnlAfter: round(leg.pnl),
     });
@@ -325,8 +340,8 @@ class BearishBreakoutDaySim {
 
   onTick(leg, price) {
     leg.ltp = price;
-    if (this.now >= TRADE_END) {
-      this.squareOffAll("TIME EXIT 15:14");
+    if (this.now >= this.tradeEnd) {
+      this.squareOffAll(`TIME EXIT ${this.tradeEnd}`);
       return;
     }
     // candles follow every tick, so "low so far" at an entry is exact
@@ -347,12 +362,12 @@ class BearishBreakoutDaySim {
       return;
     }
 
-    if (leg.mark && this.now >= TRADE_START && price >= leg.mark.level - EPS) this.enter(leg, price);
+    if (leg.mark && this.now >= this.tradeStart && price >= leg.mark.level - EPS) this.enter(leg, price);
   }
 
   levelCandidates(leg) {
     if (leg.pos) return [leg.pos.sl];
-    if (leg.mark && this.now >= TRADE_START) return [leg.mark.level];
+    if (leg.mark && this.now >= this.tradeStart) return [leg.mark.level];
     return [];
   }
 
@@ -378,14 +393,14 @@ class BearishBreakoutDaySim {
 
   runBar(leg, hhmm, bar) {
     const [o, h, l, c] = bar;
-    const b15 = bucketOf(hhmm, ENTRY_CANDLE_MIN);
-    const b5 = bucketOf(hhmm, TRACK_CANDLE_MIN);
+    const b15 = bucketOf(hhmm, ENTRY_CANDLE_MIN, this.open);
+    const b5 = bucketOf(hhmm, TRACK_CANDLE_MIN, this.open);
 
     // the first tick of a new bucket closes the previous candle (5-min first, it can move the stop)
     if (leg.c5 && leg.c5.bucket !== b5) this.complete5(leg, leg.c5);
     if (leg.c15 && leg.c15.bucket !== b15) this.complete15(leg, leg.c15);
-    if (!leg.c5 || leg.c5.bucket !== b5) leg.c5 = { bucket: b5, start: bucketStart(b5, TRACK_CANDLE_MIN), open: o, high: o, low: o, close: o };
-    if (!leg.c15 || leg.c15.bucket !== b15) leg.c15 = { bucket: b15, start: bucketStart(b15, ENTRY_CANDLE_MIN), open: o, high: o, low: o, close: o };
+    if (!leg.c5 || leg.c5.bucket !== b5) leg.c5 = { bucket: b5, start: bucketStart(b5, TRACK_CANDLE_MIN, this.open), open: o, high: o, low: o, close: o };
+    if (!leg.c15 || leg.c15.bucket !== b15) leg.c15 = { bucket: b15, start: bucketStart(b15, ENTRY_CANDLE_MIN, this.open), open: o, high: o, low: o, close: o };
 
     // before the strike is chosen only the candles are built
     if (!leg.active) {
@@ -409,16 +424,16 @@ class BearishBreakoutDaySim {
     for (const side of ["CE", "PE"]) this.warmUpHa(this.legs[side]);
     for (const side of ["CE", "PE"]) {
       const s = this.selection[side];
-      this.now = STRIKE_TIME;
-      this.log("SELECT", `${side} ${s.strike} @ ${s.price} (${STRIKE_TIME} open) — ${s.rule}`, { side, strike: s.strike, price: s.price });
+      this.now = this.strikeTime;
+      this.log("SELECT", `${side} ${s.strike} @ ${s.price} (${this.strikeTime} open) — ${s.rule}`, { side, strike: s.strike, price: s.price });
     }
 
-    for (const hhmm of minutesBetween("09:15", "15:29")) {
+    for (const hhmm of minutesBetween(this.open, this.mk.dataEnd)) {
       this.now = hhmm;
       for (const side of ["CE", "PE"]) {
         const leg = this.legs[side];
         // from the strike minute on the leg trades; earlier minutes only feed the candles
-        leg.active = hhmm >= STRIKE_TIME;
+        leg.active = hhmm >= this.strikeTime;
         const bar = this.data[side].get(leg.strike)?.[hhmm];
         if (bar) {
           leg.lastBar = hhmm;
@@ -426,12 +441,12 @@ class BearishBreakoutDaySim {
         } else {
           leg.gaps += 1;
           if (leg.gaps === 1) this.log("WARN", `${side} ${leg.strike} has no bar at ${hhmm} (data gap)`, { side });
-          if (hhmm >= TRADE_END) this.onTick(leg, leg.ltp);
+          if (hhmm >= this.tradeEnd) this.onTick(leg, leg.ltp);
         }
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll("TIME EXIT 15:14");
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.tradeEnd}`);
 
     // show the last (unfinished) candles too
     for (const leg of Object.values(this.legs)) {
@@ -449,6 +464,10 @@ class BearishBreakoutDaySim {
 export const validateBearishBreakoutOptions = (options) => validateSkipWeekdays(options);
 
 export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
+  const lots = mk.gold ? mk.lots : LOTS;
+  const tradeStart = mk.gold ? toHHMM(toMin(mk.open) + ENTRY_CANDLE_MIN) : TRADE_START;
   const assemble = (run) => {
 
     for (const d of run.days.filter((x) => x.status === "ok")) {
@@ -458,7 +477,7 @@ export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
       d.trails = d.ce.trails + d.pe.trails;
     }
 
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, lots, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -473,7 +492,7 @@ export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
         const fo = by("FORCE");
         const net = (a) => inr(a.reduce((s, t) => s + t.pnl, 0));
         analysis.push(`${trades.length} trades: ${sl.length} stopped at the entry-candle low (net ${net(sl)}), ${tr.length} on the ` +
-          `Heikin Ashi trail (net ${net(tr)}), ${fo.length} squared off at 15:14 (net ${net(fo)}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+          `Heikin Ashi trail (net ${net(tr)}), ${fo.length} squared off at ${mk.tradeEnd} (net ${net(fo)}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
       }
       const cold = run.days.filter((d) => d.status === "ok" && d.haWarmup && Object.values(d.haWarmup).some((w) => !w.used)).length;
       if (cold) analysis.push(`${cold} day(s) had too little previous-day data to warm up Heikin Ashi, so their first candles can differ from a chart.`);
@@ -488,9 +507,10 @@ export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        strike: `per side, at ${STRIKE_TIME}: the lowest price at or above ${TARGET_PRICE} (open of the ${STRIKE_TIME} bar), fixed all day, nearest weekly expiry`,
+        lotSize: mk.lotSize,
+        lots,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        strike: mk.gold ? "not used (gold has no strikes)" : `per side, at ${STRIKE_TIME}: the lowest price at or above ${TARGET_PRICE} (open of the ${STRIKE_TIME} bar), fixed all day, nearest weekly expiry`,
         entryCandleMinutes: ENTRY_CANDLE_MIN,
         trackCandleMinutes: TRACK_CANDLE_MIN,
         entryBuffer: ENTRY_BUFFER,
@@ -498,8 +518,8 @@ export async function runNiftyBearishBreakoutOptionBuyingBacktest(input) {
         trailing: `5-min Heikin Ashi (warmed up on the previous trading day): every candle that completes after the entry moves the stop to its low - ${TRAIL_OFFSET} (up or down); the first stop is the entry candle low`,
         trailOffset: TRAIL_OFFSET,
         reentry: "a fresh bearish 15-min candle that starts after the exit, then a tick above its high + 4",
-        tradeStart: TRADE_START,
-        tradeEnd: TRADE_END,
+        tradeStart,
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,

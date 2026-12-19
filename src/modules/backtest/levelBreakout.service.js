@@ -29,8 +29,9 @@
  *   - everything closed at 15:14
  */
 
-import { round, minutesBetween, LOTSIZE, TRADE_END, BacktestError } from "./backtest.service.js";
-import { runDays, summarize, inr, validateSkipWeekdays } from "./backtestRunner.js";
+import { round, minutesBetween, BacktestError } from "./backtest.service.js";
+import { runDays, summarize, validateSkipWeekdays } from "./backtestRunner.js";
+import { NIFTY_MARKET, money, spreadCost } from "./market.js";
 import { cleanCandles, optionMarkers } from "./charts.js";
 import { parseDayLimits, limitHit, limitLevels, limitParams } from "./dayLimits.js";
 import { newSt, stStep } from "./supertrend.js";
@@ -54,7 +55,7 @@ const toMin = (hhmm) => {
   return h * 60 + m;
 };
 const toHHMM = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
-const bucketOf = (hhmm, tf) => Math.floor((toMin(hhmm) - toMin("09:15")) / tf);
+const bucketOf = (hhmm, tf, open = "09:15") => Math.floor((toMin(hhmm) - toMin(open)) / tf);
 
 /** the levels a trade can use as entry / target: buy above, then T1 ... T11 */
 const LEVEL_NAMES = ["BUY ABOVE", ...Array.from({ length: TARGET_COUNT }, (_, i) => `T${i + 1}`)];
@@ -184,12 +185,12 @@ function calculateLevels(prevHigh, prevLow, open, gap = 0, levelIdx = 0, targetI
 }
 
 /** candles of tf minutes of one day's 1-min bars (09:15-15:29), aligned to 09:15 */
-function dayCandles(bars, tf) {
+function dayCandles(bars, tf, open = "09:15", last = "15:29") {
   const out = [];
-  for (const hhmm of minutesBetween("09:15", "15:29")) {
+  for (const hhmm of minutesBetween(open, last)) {
     const b = bars[hhmm];
     if (!b) continue;
-    const k = bucketOf(hhmm, tf);
+    const k = bucketOf(hhmm, tf, open);
     const c = out[out.length - 1];
     if (!c || c.k !== k) out.push({ k, open: b[0], high: b[1], low: b[2], close: b[3] });
     else {
@@ -207,9 +208,19 @@ function dayCandles(bars, tf) {
 
 class LevelBreakoutDaySim {
   static needsIndex = true;
+  static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
   constructor(day, todayData, prevData, indexBars, ctx = {}) {
     this.day = day;
     this.rules = levelRules(ctx.options);
+    this.mk = ctx.market || NIFTY_MARKET;
+    this.name = this.mk.gold ? "Gold" : "NIFTY";
+    this.open = this.mk.open;
+    this.tradeEnd = this.mk.tradeEnd;
+    this.lots = this.mk.gold ? this.mk.lots : LOTS;
+    this.rules.lotSize = this.mk.lotSize; // the day limits turn money into points with it
+    if (this.mk.gold) this.rules = { ...this.rules, moneySymbol: "$", strikeMode: "offset" };
+    // a previous day shorter than this many 1-min bars counts as missing data (gold: 80% of your window)
+    this.minPrevBars = this.mk.gold ? Math.floor((toMin(this.mk.dataEnd) - toMin(this.mk.open) + 1) * 0.8) : MIN_PREV_BARS;
     this.index = indexBars;  // real NIFTY 1-min candles of today (from the index chart, 09:15 included)
     this.data = todayData;  // nearest expiry, today
     this.prev = prevData;   // SAME contracts, previous trading day
@@ -226,7 +237,7 @@ class LevelBreakoutDaySim {
   initLeg(name) {
     return {
       name, strike: null, strikesUsed: [], firstLevels: null, levels: null,
-      pnl: 0, pts: 0, ltp: 0, lot: LOTS,
+      pnl: 0, pts: 0, ltp: 0, lot: this.lots,
       position: false, entryPrice: null, entryTime: null, entryReason: null,
       entryType: null,
       targetIdx: -1,          // highest buy target touched in the open trade (-1 = none)
@@ -298,19 +309,26 @@ class LevelBreakoutDaySim {
 
   select() {
     // ATM from the real NIFTY 09:15 candle close; the options feed's spot is only a logged fallback
-    let spot = this.index?.[SELECT_TIME]?.[3];
-    if (!spot) {
-      spot = this.data.spot[SELECT_TIME];
-      if (spot) this.log("WARN", `NIFTY index ${SELECT_TIME} candle missing, ATM taken from the options feed spot`);
+    let spot = null;
+    if (this.mk.gold) {
+      spot = this.index?.[this.open]?.[3] ?? this.data.spot?.[this.open] ?? 1; // gold has no strikes: only the one series is used
+    } else {
+      spot = this.index?.[SELECT_TIME]?.[3];
+      if (!spot) {
+        spot = this.data.spot[SELECT_TIME];
+        if (spot) this.log("WARN", `NIFTY index ${SELECT_TIME} candle missing, ATM taken from the options feed spot`);
+      }
+      if (!spot) return `no NIFTY price at ${SELECT_TIME} to pick the ATM strike`;
     }
-    if (!spot) return `no NIFTY price at ${SELECT_TIME} to pick the ATM strike`;
     this.spotAtSelect = round(spot);
-    this.atm = Math.round(spot / STRIKE_STEP) * STRIKE_STEP;
+    this.atm = this.mk.gold ? null : Math.round(spot / STRIKE_STEP) * STRIKE_STEP;
 
     for (const side of ["CE", "PE"]) {
       const leg = this.legs[side];
       let strike;
-      if (this.rules.strikeMode === "ltp") {
+      if (this.mk.gold) {
+        strike = this.data[side].keys().next().value; // the one gold series
+      } else if (this.rules.strikeMode === "ltp") {
         strike = this.pickByLtp(side);
         if (strike === null) return `no ${side} strike with a premium ${this.rules.ltpMode === "nearest" ? "near" : this.rules.ltpMode} ${this.rules.ltpValue} at ${SELECT_TIME}`;
       } else {
@@ -322,15 +340,15 @@ class LevelBreakoutDaySim {
       const prevBars = this.prev[side].get(strike);
       if (!prevBars) return `no previous-day data for ${side} ${strike} (Dhan serves only a narrow strike window for the next expiry on the previous day)`;
       // previous session only incl. the closing session (09:15-15:39, ends 15:40)
-      const pb = Object.entries(prevBars).filter(([k]) => k >= "09:15" && k <= "15:39").map(([, b]) => b);
-      if (pb.length < MIN_PREV_BARS) {
+      const pb = Object.entries(prevBars).filter(([k]) => k >= this.open && k <= (this.mk.gold ? this.mk.dataEnd : "15:39")).map(([, b]) => b);
+      if (pb.length < this.minPrevBars) {
         return `previous-day data for ${side} ${strike} is incomplete (${pb.length} bars), levels would be wrong`;
       }
-      if (!bars["09:15"]) return `no ${side} ${strike} bar at 09:15, today's open is unknown`;
-      const open = bars["09:15"][0];
+      if (!bars[this.open]) return `no ${side} ${strike} bar at ${this.open}, today's open is unknown`;
+      const open = bars[this.open][0];
       let gap = 0;
       if (this.rules.gapShift) {
-        const keys = Object.keys(prevBars).filter((k) => k >= "09:15" && k <= "15:39").sort();
+        const keys = Object.keys(prevBars).filter((k) => k >= this.open && k <= (this.mk.gold ? this.mk.dataEnd : "15:39")).sort();
         const prevClose = keys.length ? prevBars[keys[keys.length - 1]][3] : null;
         if (!(prevClose > 0)) return `no previous-day close of ${side} ${strike} to measure the gap`;
         gap = open - prevClose;
@@ -368,11 +386,11 @@ class LevelBreakoutDaySim {
   /** run the previous day's exit-timeframe candles of the same strike through the indicator, so today starts like a chart does */
   warmSupertrend(leg, prevBars) {
     const { stPeriod, stFactor, exitTf } = this.rules;
-    const candles = prevBars ? dayCandles(prevBars, exitTf) : [];
+    const candles = prevBars ? dayCandles(prevBars, exitTf, this.open, this.mk.dataEnd) : [];
     for (const c of candles) stStep(leg.st, c, stPeriod, stFactor);
     leg.stWarm = { candles: candles.length, ready: leg.st.atr !== null };
     if (candles.length < 2 * stPeriod) {
-      this.now = "09:15";
+      this.now = this.open;
       this.log("WARN", `${leg.name} ${leg.strike}: only ${candles.length} previous-day ${exitTf}-min candles for the Supertrend, its first values of the day can differ from a chart`, { side: leg.name });
     }
   }
@@ -413,7 +431,8 @@ class LevelBreakoutDaySim {
   }
 
   exit(leg, price, reason, kind) {
-    const tradePnl = (price - leg.entryPrice) * LOTSIZE * leg.lot;
+    const cost = spreadCost(this.mk, leg.lot); // the broker's spread, once per trade (0 when off)
+    const tradePnl = (price - leg.entryPrice) * this.mk.lotSize * leg.lot - cost;
     leg.pnl += tradePnl;
     leg.pts += price - leg.entryPrice;
     const L = leg.levels;
@@ -421,7 +440,7 @@ class LevelBreakoutDaySim {
       side: leg.name,
       strike: leg.strike,
       lot: leg.lot,
-      quantity: leg.lot * LOTSIZE,
+      quantity: leg.lot * this.mk.lotSize,
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -440,6 +459,7 @@ class LevelBreakoutDaySim {
       exitReason: reason,
       exitType: kind,
       points: round(price - leg.entryPrice),
+      ...(cost ? { cost: round(cost) } : {}),
       pnl: round(tradePnl),
       sidePnlAfter: round(leg.pnl),
     });
@@ -512,7 +532,7 @@ class LevelBreakoutDaySim {
       this.log("REARM", `${leg.name} ${tf}-min close ${c} < ${L.entryName.toLowerCase()} ${P} -> re-armed`, { side: leg.name });
       return;
     }
-    if (leg.retest || !leg.armed || !this.rules.candleEntry || !(c > P) || this.now >= TRADE_END) return;
+    if (leg.retest || !leg.armed || !this.rules.candleEntry || !(c > P) || this.now >= this.tradeEnd) return;
     const why = `${tf}-min close ${round(c)} > ${L.entryName.toLowerCase()} ${P}`;
     if (this.rules.retest) {
       leg.retest = { since: this.now, close: round(c) };
@@ -534,8 +554,8 @@ class LevelBreakoutDaySim {
 
   onTick(leg, ltp, closed = null) {
     leg.ltp = ltp;
-    if (this.now >= TRADE_END) {
-      this.squareOffAll("TIME EXIT 15:14");
+    if (this.now >= this.tradeEnd) {
+      this.squareOffAll(`TIME EXIT ${this.tradeEnd}`);
       return;
     }
     if (leg.tradingDisabled) return;
@@ -604,7 +624,7 @@ class LevelBreakoutDaySim {
   /** feeds one candle track (leg.en / leg.ex); returns the candle that just completed (first tick of a new slot) or null */
   feedCandle(track, tf, hhmm, bar) {
     const [o, h, l, c] = bar;
-    const bucket = bucketOf(hhmm, tf);
+    const bucket = bucketOf(hhmm, tf, this.open);
     if (track.bucket !== bucket) {
       const closed = track.candle;
       track.bucket = bucket;
@@ -627,21 +647,21 @@ class LevelBreakoutDaySim {
   }
 
   run() {
-    this.now = "09:16";
+    this.now = this.mk.select;
     const err = this.select();
     if (err) return err;
 
-    for (const hhmm of minutesBetween("09:15", "15:29")) {
+    for (const hhmm of minutesBetween(this.open, this.mk.dataEnd)) {
       this.now = hhmm;
       for (const side of ["CE", "PE"]) {
         const leg = this.legs[side];
         const bar = this.data[side].get(leg.strike)?.[hhmm];
         if (bar) this.runBar(leg, hhmm, bar);
-        else if (hhmm >= TRADE_END) this.onTick(leg, leg.ltp);
+        else if (hhmm >= this.tradeEnd) this.onTick(leg, leg.ltp);
       }
       if (this.dayClosed) break;
     }
-    if (!this.dayClosed) this.squareOffAll("TIME EXIT 15:14");
+    if (!this.dayClosed) this.squareOffAll(`TIME EXIT ${this.tradeEnd}`);
     return null;
   }
 }
@@ -658,6 +678,8 @@ export const validateLevelBreakoutOptions = (options) => {
 
 export async function runNiftyOptionLevelBreakoutBacktest(input) {
   const rules = levelRules(input.options);
+  const mk = input.mk || NIFTY_MARKET;
+  const inr = (x) => money(x, mk);
   const assemble = (run) => {
     // Supertrend exits per leg / day
     for (const d of run.days.filter((x) => x.status === "ok")) {
@@ -669,7 +691,7 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
       if (input.slim) delete d.supertrend; // range runs: the day dropdowns do not show the candle table
     }
 
-    const sum = summarize(run.days, LOTS);
+    const sum = summarize(run.days, mk.gold ? mk.lots : LOTS, mk);
     let analysis = ["No traded days in this range."];
     let summary = null;
     if (sum) {
@@ -703,12 +725,12 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
           analysis.push(`Day limits (${rules.limitUnit}): ${summary.dayLimits.target} day(s) ended on the day target (net ${net(dl("DAY_TARGET"))}), ${summary.dayLimits.loss} on the day SL (net ${net(dl("DAY_SL"))}).`);
         }
         analysis.push(`${trades.length} trades: ${st.length} closed when the Supertrend (${rules.stPeriod}, ${rules.stFactor}) turned sell (net ${net(st)}), ` +
-          `${rules.targetName ? `${tg.length} hit the ${rules.targetName} target (net ${net(tg)}; each ended trading in that option for the day), ` : ""}${fo.length} squared off at 15:14 (net ${net(fo)}). ${reached} reached at least T1 (best run: T${best}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
+          `${rules.targetName ? `${tg.length} hit the ${rules.targetName} target (net ${net(tg)}; each ended trading in that option for the day), ` : ""}${fo.length} squared off at ${mk.tradeEnd} (net ${net(fo)}). ${reached} reached at least T1 (best run: T${best}). Avg win ${inr(summary.avgWin)} vs avg loss ${inr(summary.avgLoss)}.`);
         if (rules.bufferExit !== null) analysis.push(`${dl("BUFFER").length} trades closed by the ${rules.bufferExit}-point buffer exit below ${rules.levelName.toLowerCase()} (net ${net(dl("BUFFER"))}).`);
         const kinds = ["CANDLE", "TICK", "RETEST"].map((k) => [k, trades.filter((t) => t.entryType === k)]).filter(([, a]) => a.length);
         if (rules.tickEntry || rules.retest) analysis.push(`Entries: ${kinds.map(([k, a]) => `${a.length} ${k.toLowerCase()} (net ${net(a)})`).join(", ")}.`);
         const sell = trades.filter((t) => t.supertrendAtEntry?.trend === "sell").length;
-        if (sell) analysis.push(`${sell} trade(s) were entered while the Supertrend was already in sell, so they only exit after it turns buy and then sell again, or at 15:14.`);
+        if (sell) analysis.push(`${sell} trade(s) were entered while the Supertrend was already in sell, so they only exit after it turns buy and then sell again, or at ${mk.tradeEnd}.`);
       }
       analysis.push(...tail.filter((x) => !x.startsWith("Best pivot")));
     }
@@ -719,9 +741,10 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
       params: {
         fromDate: input.fromDate,
         toDate: input.toDate,
-        lotSize: LOTSIZE,
-        lots: LOTS,
-        strike: rules.strikeMode === "ltp"
+        lotSize: mk.lotSize,
+        lots: mk.gold ? mk.lots : LOTS,
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        strike: mk.gold ? "not used (gold has no strikes)" : rules.strikeMode === "ltp"
           ? `strike whose premium at ${SELECT_TIME} is ${rules.ltpMode === "nearest" ? "nearest to" : rules.ltpMode === "above" ? "just above" : "just below"} ${rules.ltpValue}, fixed all day`
           : `${strikeLabel(rules.strikeOffset)} from the NIFTY ${SELECT_TIME} 1-min close (nearest ${STRIKE_STEP}), fixed all day`,
         entryCandleMinutes: rules.entryTf,
@@ -741,8 +764,8 @@ export async function runNiftyOptionLevelBreakoutBacktest(input) {
         candleMinutes: rules.exitTf,
         exit: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) on the option's ${rules.exitTf}-min chart turning sell (read on the candle close), warmed up on the previous trading day; ${rules.bufferExit === null ? "no point stop" : `buffer exit on a tick ${rules.bufferExit} points below the entry level`}${rules.targetName ? `; target ${rules.targetName} (the option is not traded again that day)` : ", no target exit"}${rules.dayTarget !== null || rules.daySl !== null ? "; day limits as set" : ""}`,
         rearm: `${rules.entryTf}-min close below ${rules.levelName.toLowerCase()} after an exit`,
-        ...limitParams(rules),
-        tradeEnd: TRADE_END,
+        ...limitParams(mk.gold ? { ...rules, moneySymbol: "$" } : rules),
+        tradeEnd: mk.tradeEnd,
       },
       summary,
       analysis,
