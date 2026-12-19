@@ -9,6 +9,8 @@
  *   lines:   [{ name, color, values: [n|null ...], colors?: [c ...], dash?, step? }],   one value per candle
  *   levels:  [{ name, value, color, dash?, from?, to? }],                              from / to = "HH:MM"
  *   markers: [{ time, kind: buy | sell | exit | info, text, price?, at?: "low" | "high" }]
+ *   panes?:  [{ id, title, lines: [{ name, color, values, width?, dash? }], bars?: [{ name, values, colors: [up, down] }],
+ *             levels?: [{ name, value, color, dash? }], min?, max? }]   indicator panels under the candles, one value per candle
  * }
  */
 
@@ -93,7 +95,7 @@ export function optionTradeCharts(data, trades, tf) {
 }
 
 /** index chart: candle rows with indicator values; lines = [{ name, color, key, colorKey?, colorMap? }] */
-export function indexChart({ id = "index", title, subtitle, tf, rows, lines = [], levels = [], markers = [] }) {
+export function indexChart({ id = "index", title, subtitle, tf, rows, lines = [], levels = [], markers = [], panes }) {
   return {
     id,
     title,
@@ -110,5 +112,6 @@ export function indexChart({ id = "index", title, subtitle, tf, rows, lines = []
     })),
     levels,
     markers,
+    ...(panes ? { panes } : {}),
   };
 }

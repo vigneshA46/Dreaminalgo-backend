@@ -370,7 +370,11 @@ class MultiIndicatorDaySim {
     const rows = this.rows.filter((x) => x.today).map((x) => ({
       time: x.start, open: x.open, high: x.high, low: x.low, close: x.close, end: x.end,
       emaFast: x.emaFast, emaSlow: x.emaSlow, supertrend: x.st, trend: x.stDir === -1 ? "buy" : "sell",
+      macd: x.macd, signal: x.signal, rsi: x.rsi, ready: x.ready,
     }));
+    // the first candles of a series are not settled yet: nothing is drawn for them
+    const col = (key, digits = 2) => rows.map((x) => (x.ready && Number.isFinite(x[key]) ? round(x[key], digits) : null));
+    const hist = rows.map((x) => (x.ready && Number.isFinite(x.macd) ? round(x.macd - x.signal, 2) : null));
     const held = this.openAtEnd;
     // markers only for what happened today: a carried trade's entry belongs to an earlier chart
     const today = this.trades.map((t) => (t.entryDate === this.day ? t : { ...t, entryTime: "09:15" }));
@@ -381,7 +385,7 @@ class MultiIndicatorDaySim {
       charts: [
         indexChart({
           title: `NIFTY ${tf}-min · EMA ${r.emaFast} / ${r.emaSlow} · Supertrend (${r.supertrend.period}, ${r.supertrend.factor})`,
-          subtitle: "signals come from this chart (MACD and RSI values are in each entry / exit reason); the trades are options",
+          subtitle: "signals come from this chart (MACD and RSI are in the panels below it); the trades are options",
           tf,
           rows,
           lines: [
@@ -390,6 +394,26 @@ class MultiIndicatorDaySim {
             { name: "Supertrend", color: "#2f9e44", key: "supertrend", colorKey: "trend", colorMap: { buy: "#2f9e44", sell: "#e03131" }, width: 1.8 },
           ],
           markers: indexMarkers([...today, ...open]),
+          panes: [
+            {
+              id: "macd",
+              title: `MACD (${r.macd.fast}, ${r.macd.slow}, ${r.macd.signal})`,
+              lines: [
+                { name: "MACD", color: "#1c7ed6", values: col("macd"), width: 1.5 },
+                { name: "Signal", color: "#f08c00", values: col("signal"), width: 1.5 },
+              ],
+              bars: [{ name: "Histogram", values: hist, colors: ["#2f9e44", "#e03131"] }],
+              levels: [{ name: "0", value: 0, color: "#868e96", dash: "3 3" }],
+            },
+            {
+              id: "rsi",
+              title: `RSI (${r.rsi.length})`,
+              lines: [{ name: "RSI", color: "#7048e8", values: col("rsi"), width: 1.5 }],
+              levels: [{ name: String(r.rsi.level), value: r.rsi.level, color: "#868e96", dash: "3 3" }, { name: "70", value: 70, color: "#ced4da", dash: "2 4" }, { name: "30", value: 30, color: "#ced4da", dash: "2 4" }],
+              min: 0,
+              max: 100,
+            },
+          ],
         }),
         ...optionTradeCharts(this.data, [...today, ...open], tf),
       ],
