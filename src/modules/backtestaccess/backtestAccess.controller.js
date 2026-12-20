@@ -12,6 +12,7 @@ import { validateCumOptions } from "../backtest/pivotCumulative.service.js";
 import { validateRangeTracingOptions } from "../backtest/rangeTracing.service.js";
 import { validateSupertrendOptions } from "../backtest/supertrendStrategy.service.js";
 import { validateGannOptions } from "../backtest/gannLevels.service.js";
+import { validateVasOptions } from "../backtest/vasLevels.service.js";
 import { validateMultiIndicatorOptions } from "../backtest/multiIndicatorHolding.service.js";
 import { validateHeikinAshiOptions } from "../backtest/heikinAshi.service.js";
 import { validateLevelsOptions } from "../backtest/reversalStrategy.service.js";
@@ -129,6 +130,7 @@ const RANGE_VALIDATORS = {
   range_tracing_strategy: validateRangeTracingOptions,
   nifty_supertrend_option_buying: validateSupertrendOptions,
   nifty_gann_levels_strategy: validateGannOptions,
+  nifty_vas_levels_strategy: validateVasOptions,
   multi_indicator_holding_strategy: validateMultiIndicatorOptions,
   nifty_heikin_ashi_option_buying: validateHeikinAshiOptions,
   nifty_reversal_levels_option_buying: validateLevelsOptions,

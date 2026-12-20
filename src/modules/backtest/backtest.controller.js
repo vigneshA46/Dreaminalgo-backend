@@ -21,6 +21,7 @@ import * as rsiEmaService from "./rsiEmaCrossover.service.js";
 import * as rangeLinesService from "./rangeLinesSelling.service.js";
 import * as multiIndicatorService from "./multiIndicatorHolding.service.js";
 import * as gannService from "./gannLevels.service.js";
+import * as vasService from "./vasLevels.service.js";
 import { startJob, getJob, cancelJob, getJobCharts } from "./backtestJobs.js";
 import { assertCloudflareRange, cloudflareRange, cloudflareFuturesRange } from "./cloudflareData.js";
 import { assertMarketAllowed, assertForexRange } from "./market.js";
@@ -154,6 +155,7 @@ const RANGE_JOBS = {
   range_tracing_strategy: { run: rangeTracingService.runRangeTracingBacktest, validate: rangeTracingService.validateRangeTracingOptions },
   nifty_heikin_ashi_option_buying: { run: heikinAshiService.runHeikinAshiBacktest, validate: heikinAshiService.validateHeikinAshiOptions },
   nifty_gann_levels_strategy: { run: gannService.runGannLevelsBacktest, validate: gannService.validateGannOptions },
+  nifty_vas_levels_strategy: { run: vasService.runVasLevelsBacktest, validate: vasService.validateVasOptions },
   multi_indicator_holding_strategy: { run: multiIndicatorService.runMultiIndicatorHoldingBacktest, validate: multiIndicatorService.validateMultiIndicatorOptions },
   nifty_supertrend_option_buying: { run: supertrendStrategyService.runSupertrendStrategyBacktest, validate: supertrendStrategyService.validateSupertrendOptions },
   nifty_reversal_levels_option_buying: { run: reversalStrategyService.runReversalLevelsBacktest, validate: reversalStrategyService.validateLevelsOptions },
@@ -233,6 +235,10 @@ export const startHeikinAshiJob = startRangeJob("nifty_heikin_ashi_option_buying
 // POST /api/backtest/nifty_gann_levels_strategy and /start
 export const niftyGannLevels = runBacktest(gannService.runGannLevelsBacktest);
 export const startGannLevelsJob = startRangeJob("nifty_gann_levels_strategy");
+
+// POST /api/backtest/nifty_vas_levels_strategy and /start
+export const niftyVasLevels = runBacktest(vasService.runVasLevelsBacktest);
+export const startVasLevelsJob = startRangeJob("nifty_vas_levels_strategy");
 
 // POST /api/backtest/multi_indicator_holding_strategy and /start
 export const multiIndicatorHolding = runBacktest(multiIndicatorService.runMultiIndicatorHoldingBacktest);
