@@ -38,7 +38,7 @@ export const BACKTEST_STRATEGIES = {
     title: "VAS_levels_strategy",
     description:
       "Lines from the first 5-minute candle (09:15-09:20): ENTRY = its close rounded, target = ENTRY + points, SL = ENTRY - points (25 / 25). Option based: each option's candle closing above its own ENTRY buys it. Index based: a NIFTY close above ENTRY buys a CE, below ENTRY a PE. " +
-      "Entry and exit timeframes, close or tick based SL, strike, trades per side, max trades per day, day MTM target / SL. Square off 15:14.",
+      "Entry and exit timeframes, close or tick based SL, trailing SL, point based entry / exit, retest entry, strike, trades per side, max trades per day, day MTM target / SL. Square off 15:14.",
     run: runVasLevelsBacktest,
     markets: ["nifty", "xauusd"],
   },
