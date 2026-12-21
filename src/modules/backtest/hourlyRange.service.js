@@ -102,6 +102,7 @@ function cycleDefs(mk) {
 // =========================
 
 class HourlyRangeDaySim {
+  static usesRange = true;
   constructor(day, options, index, rules, mk = NIFTY_MARKET) {
     this.day = day;
     this.mk = mk;
@@ -607,7 +608,7 @@ async function runHourlyRangeTouch(input, { strategy, rules, goldOk = false }) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         cycles: cycleList.map((c) => ({ cycle: c.k, range: [c.rangeStart, c.readyAt], window: [c.readyAt, c.windowEnd] })),
         candleMinutes,
         rangeMode: rules.rangeMode,

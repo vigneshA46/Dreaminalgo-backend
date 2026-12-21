@@ -72,7 +72,8 @@ export const parseStrike = (s) => {
 export const strikeLabel = (n) => (n === 0 ? "ATM" : n > 0 ? `ITM${n}` : `OTM${-n}`);
 
 /** request body "options" -> rules; throws BacktestError(400) with a list of messages */
-export function lineRules(raw = {}) {
+export function lineRules(raw = {}, mk = null) {
+  const gold = !!mk?.gold;
   const o = raw && typeof raw === "object" ? raw : {};
   const errors = [];
   const timeframe = o.timeframe === undefined ? LINE_DEFAULTS.timeframe : Number(o.timeframe);
@@ -93,8 +94,15 @@ export function lineRules(raw = {}) {
     if (!Number.isInteger(v) || v < min || v > max) errors.push(`options.${name} must be a whole number from ${min} to ${max}`);
     return v;
   };
-  const startLot = whole("startLot", 1, 100);
-  const resetLot = whole("resetLot", 1, 100);
+  // gold: the ladder is in real lots (0.01 ... 100); NIFTY: whole lots
+  const lotNum = (name, min, max, def) => {
+    if (!gold) return whole(name, min, max);
+    const v = o[name] === undefined ? def : Number(o[name]);
+    if (!Number.isFinite(v) || v < 0.01 || v > 100 || Math.abs(v * 100 - Math.round(v * 100)) > 1e-9) errors.push(`options.${name} must be from 0.01 to 100 lots in steps of 0.01`);
+    return v;
+  };
+  const startLot = lotNum("startLot", 1, 100, mk?.lots);
+  const resetLot = lotNum("resetLot", 1, 100, mk?.lots);
   const reentry = o.reentry === undefined ? LINE_DEFAULTS.reentry : o.reentry;
   if (typeof reentry !== "boolean") errors.push("options.reentry must be true or false");
   let pointEntry = null;
@@ -117,8 +125,9 @@ export function lineRules(raw = {}) {
     }
     if (!v.enabled) return null;
     const n = Number(v.value);
-    if (!Number.isInteger(n) || n < min || n > max) {
-      errors.push(`options.${name}.value must be a whole number from ${min} to ${max}`);
+    const decimalLots = gold && name === "lotIncrease"; // real lots on gold
+    if (decimalLots ? !(n >= 0.01 && n <= 100 && Math.abs(n * 100 - Math.round(n * 100)) < 1e-9) : !Number.isInteger(n) || n < min || n > max) {
+      errors.push(decimalLots ? "options.lotIncrease.value must be from 0.01 to 100 lots in steps of 0.01" : `options.${name}.value must be a whole number from ${min} to ${max}`);
       return null;
     }
     return n;
@@ -163,11 +172,12 @@ export function lineRules(raw = {}) {
   return { timeframe, strikeMode, strikeOffset, ltpMode, ltpValue, slType, limitUnit, dayTarget, daySl, startLot, resetLot, reentry, rearm, pointEntry, lotIncrease, lotIncreaseEvery, tradeTarget };
 }
 
-export const validateFirstCandleLineOptions = (options) => {
-  lineRules(options);
+export const validateFirstCandleLineOptions = (options, mk = null) => {
+  lineRules(options, mk);
 };
 
 export class FirstCandleLineDaySim {
+  static usesRange = true;
   static needsPrev = false;
   static needsIndex = true;
   static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
@@ -179,10 +189,10 @@ export class FirstCandleLineDaySim {
     this.open = toMin(this.mk.open);
     this.dayEnd = this.mk.gold ? this.mk.tradeEnd : DAY_END;
     // gold: every "lot" of the ladder is your lot size (Gold settings)
-    this.unitQty = this.mk.lotSize * (this.mk.gold ? this.mk.lots : 1);
+    this.unitQty = this.mk.lotSize; // gold: the ladder is already in real lots
     this.data = data; // nearest-expiry option bars, today
     this.index = index || {};
-    this.rules = lineRules(ctx.options);
+    this.rules = lineRules(ctx.options, ctx.market);
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
     this.trades = [];
     this.events = [];
@@ -323,7 +333,7 @@ export class FirstCandleLineDaySim {
 
   exitPosition(leg, price, reason, kind) {
     const pts = price - leg.entryPrice;
-    const cost = spreadCost(this.mk, leg.entryLot * (this.mk.gold ? this.mk.lots : 1)); // the broker's spread, once per trade (0 when off)
+    const cost = spreadCost(this.mk, leg.entryLot); // the broker's spread, once per trade (0 when off)
     const pnl = pts * this.unitQty * leg.entryLot - cost;
     leg.pnl += pnl;
     leg.pts += pts;
@@ -332,7 +342,7 @@ export class FirstCandleLineDaySim {
       strike: leg.strike,
       strikeType: this.strikeText,
       lot: leg.entryLot,
-      quantity: leg.entryLot * this.unitQty,
+      quantity: round(leg.entryLot * this.unitQty, 2),
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -356,7 +366,7 @@ export class FirstCandleLineDaySim {
       leg.slStreak = 0;
     } else if (kind === "SL" && pnl < 0) {
       leg.slStreak += 1;
-      if (this.rules.lotIncrease !== null && leg.slStreak % this.rules.lotIncreaseEvery === 0) leg.lot += this.rules.lotIncrease;
+      if (this.rules.lotIncrease !== null && leg.slStreak % this.rules.lotIncreaseEvery === 0) leg.lot = round(leg.lot + this.rules.lotIncrease, 2);
     } else if (pnl >= 0) {
       leg.slStreak = 0;
     }
@@ -573,7 +583,7 @@ export class FirstCandleLineDaySim {
 }
 
 export async function runNiftyFirstCandleLineBacktest(input) {
-  const rules = lineRules(input.options); // bad settings -> 400 before any data is loaded
+  const rules = lineRules(input.options, input.mk); // bad settings -> 400 before any data is loaded
   const mk = input.mk || NIFTY_MARKET;
   const inr = (x) => money(x, mk);
   const dayEnd = mk.gold ? mk.tradeEnd : DAY_END;
@@ -625,7 +635,7 @@ export async function runNiftyFirstCandleLineBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: mk.lotSize,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: "the lot ladder is in real lots", spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         lots: `start ${rules.startLot}${rules.lotIncrease !== null ? `; +${rules.lotIncrease} after ${rules.lotIncreaseEvery === 1 ? "each losing stop" : `every ${rules.lotIncreaseEvery} consecutive losing stops`}` : "; no increase"}${rules.tradeTarget ? `; reset to ${rules.resetLot} after a trade target` : ""} (${mk.gold ? "BUY and SELL" : "CE and PE"} separately)`,
         reentry: !rules.reentry ? "off (one trade per side per day)" : rules.rearm ? "allowed after the price closes back at or below the line" : "allowed",
         tradeTarget: rules.tradeTarget ? `${rules.tradeTarget.kind === "recover" ? "recover earlier losses + " : ""}${rules.tradeTarget.value} ${rules.tradeTarget.unit === "points" ? "points" : "rupees"}` : false,

@@ -508,7 +508,7 @@ export async function runGannLevelsBacktest(input) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.lots ?? LOTS,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         mode: mk.gold ? (rules.mode === "index" ? "index based: gold candles decide, the trade is gold (BUY above / SELL below)" : "price based: each side (BUY gold, SELL = mirrored gold) on its own chart") : rules.mode === "index" ? "index based: NIFTY candles decide, options are traded" : "option based: each option on its own chart",
         candleMinutes: rules.timeframe,
         lines: `GANN BULLISH = first price of the day x 1.0001, GANN BEARISH = first price x (1 - 0.00154), from the ${rules.mode === "index" ? (mk.gold ? "gold" : "NIFTY") : mk.gold ? "side's" : "option's"} ${mk.open} open`,

@@ -143,7 +143,7 @@ export function rangeRules(raw = {}, mk = null) {
   };
   let pivot = null;
   try {
-    pivot = pivotRules(forPivot);
+    pivot = pivotRules(forPivot, mk);
   } catch (e) {
     errors.push(...(Array.isArray(e.details) ? e.details : [e.message]));
   }
@@ -168,7 +168,11 @@ export function rangeRules(raw = {}, mk = null) {
   else if (ps.enabled) {
     const v = Number(ps.value);
     if (!Number.isFinite(v) || v < 0) errors.push("options.pointStop.value must be 0 or more points");
-    else pointStop = { value: v };
+    else {
+      const scope = ps.scope === undefined ? "trade" : String(ps.scope);
+      if (!["trade", "candle"].includes(scope)) errors.push("options.pointStop.scope must be trade (the whole trade) or candle (the entry candle only)");
+      pointStop = { value: v, scope };
+    }
   }
   if (closeEntry === false && buffer === null) errors.push("options.closeEntry and options.pointEntry cannot both be off");
 
@@ -263,6 +267,7 @@ export const validateRangeTracingOptions = (options, mk = null) => {
 // =========================
 
 class RangeTracingDaySim extends PivotBasedDaySim {
+  static usesRange = true; // marks a range: a gold session with range marking off is not traded
   static rulesFrom(options, mk) {
     return rangeRules(options, mk);
   }
@@ -724,7 +729,7 @@ export async function runRangeTracingBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: mk.lotSize,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: "the lot ladder is in real lots", spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         mode: rules.mode,
         tradeType: rules.sell ? "sell" : "buy",
         description: rules.noRange

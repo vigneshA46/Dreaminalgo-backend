@@ -65,6 +65,7 @@ const CALL_GAP_MS = 220;          // Dhan data API ~5 req/s
 const EXPIRY_TV_MAX = 25.0;       // lowest ATM straddle time value 15:15-15:29 below this -> expiry day
 const TICK_EPS = 0.05;            // NSE option tick size
 const MAX_RANGE_DAYS = 92;
+export const MAX_RANGE_DAYS_GOLD = 1100;      // gold: the stored bars, up to about three years per run
 export const MAX_RANGE_DAYS_CLOUDFLARE = 400;   // stored data: no Dhan quota to protect, a year or more per run
 const IST_OFFSET_SEC = 19800;
 
@@ -989,7 +990,7 @@ export function validateBacktestInput(body) {
     if (toDate >= today) errors.push(`toDate must be before today (${today}) — only completed days can be backtested`);
     if (!cloudflare && fromDate < fiveYearsAgo) errors.push(`fromDate is older than Dhan's 5-year expired options history (${fiveYearsAgo})`);
     const span = (new Date(`${toDate}T00:00:00Z`) - new Date(`${fromDate}T00:00:00Z`)) / 86400000 + 1;
-    const maxDays = cloudflare ? MAX_RANGE_DAYS_CLOUDFLARE : MAX_RANGE_DAYS;
+    const maxDays = mk.gold ? MAX_RANGE_DAYS_GOLD : cloudflare ? MAX_RANGE_DAYS_CLOUDFLARE : MAX_RANGE_DAYS;
     if (span > maxDays) errors.push(`date range is ${span} days — max ${maxDays} per request`);
   }
 

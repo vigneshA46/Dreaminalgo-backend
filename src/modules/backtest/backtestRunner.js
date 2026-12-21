@@ -59,7 +59,110 @@ export function validateSkipWeekdays(options) {
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
 }
 
+/**
+ * Gold sessions: marketSettings.sessions switches on one or more session windows. Each enabled session is run as its own
+ * independent pass (its own window, previous-session data, ranges, entries and limits), then the passes are merged day by
+ * day: trades are tagged with the session, P&L adds up. A strategy that marks a range (SimClass.usesRange) skips a session
+ * whose "mark range" switch is off (no range there = no range entries).
+ */
 export async function runDays(input, SimClass, label, hooks = {}) {
+  const sessions = input.mk?.gold ? input.mk.sessions : null;
+  if (!sessions?.length) return runDaysOnce(input, SimClass, label, hooks);
+  const use = sessions.filter((x) => x.markRange || !SimClass.usesRange);
+  if (!use.length) throw new BacktestError("No session to trade", 400, ["every enabled session has range marking switched off, and this strategy trades on a range"]);
+  const runs = [];
+  const charts = new Map(); // date -> [{ label, charts }]
+  let cancelled = false;
+  for (const [i, sx] of use.entries()) {
+    const sub = {
+      ...input,
+      mk: Object.freeze({ ...sx, sessions: null }),
+      onUpdate: null,
+      collectCharts: (day, list) => {
+        if (!charts.has(day)) charts.set(day, []);
+        charts.get(day).push({ label: sx.sessionLabel, charts: list });
+      },
+    };
+    if (input.onUpdate) input.onUpdate({ progress: { done: i, total: use.length, date: sx.sessionLabel } });
+    const r = await runDaysOnce(sub, SimClass, `${label} (${sx.sessionLabel})`, { ...hooks, assemble: null });
+    runs.push({ sx, r });
+    if (r.cancelled) {
+      cancelled = true;
+      break;
+    }
+  }
+  const merged = mergeSessionRuns(runs, input);
+  if (input.collectCharts) {
+    for (const [day, parts] of charts) {
+      input.collectCharts(day, parts.flatMap((p) => (Array.isArray(p.charts) ? p.charts.map((c) => (c && typeof c === "object" && c.title ? { ...c, title: `${p.label} · ${c.title}` } : c)) : [])));
+    }
+  }
+  return { ...merged, cancelled, doneDays: runs.at(-1)?.r.doneDays ?? 0, totalDays: runs.at(-1)?.r.totalDays ?? 0 };
+}
+
+const sum = (a, b) => round((a || 0) + (b || 0));
+
+/** the days of several session passes -> one record per date */
+function mergeSessionRuns(runs, input) {
+  const byDate = new Map();
+  for (const { sx, r } of runs) for (const d of r.days) {
+    if (!byDate.has(d.date)) byDate.set(d.date, []);
+    byDate.get(d.date).push({ sx, d });
+  }
+  const rank = { ok: 0, skipped: 1, error: 2, holiday: 3 };
+  let cumulative = 0;
+  const days = [];
+  for (const date of [...byDate.keys()].sort()) {
+    const parts = byDate.get(date);
+    const oks = parts.filter((x) => x.d.status === "ok");
+    if (!oks.length) {
+      days.push([...parts].sort((a, b) => (rank[a.d.status] ?? 9) - (rank[b.d.status] ?? 9))[0].d);
+      continue;
+    }
+    const merged = { ...oks[0].d };
+    const leg = (k) => {
+      const l = oks.map((x) => x.d[k]);
+      return {
+        ...l[0],
+        pnl: l.reduce((t, x) => sum(t, x.pnl), 0),
+        trades: l.reduce((t, x) => t + x.trades, 0),
+        targets: l.reduce((t, x) => t + x.targets, 0),
+        stopLosses: l.reduce((t, x) => t + x.stopLosses, 0),
+        strikes: l.flatMap((x) => x.strikes || []),
+        strikeChanges: l.reduce((t, x) => t + x.strikeChanges, 0),
+        ...(l.some((x) => x.maxLot !== undefined) ? { maxLot: Math.max(...l.map((x) => x.maxLot ?? 0)) } : {}),
+      };
+    };
+    merged.ce = leg("ce");
+    merged.pe = leg("pe");
+    merged.dayPnl = oks.reduce((t, x) => sum(t, x.d.dayPnl), 0);
+    cumulative += merged.dayPnl;
+    merged.cumulativePnl = round(cumulative);
+    merged.trades = oks.flatMap((x) => x.d.trades.map((t) => ({ ...t, session: x.sx.sessionLabel })));
+    merged.totalTrades = merged.trades.length;
+    merged.targets = merged.ce.targets + merged.pe.targets;
+    merged.stopLosses = merged.ce.stopLosses + merged.pe.stopLosses;
+    merged.closeReason = oks.map((x) => `${x.sx.sessionLabel}: ${x.d.closeReason}`).join(" | ");
+    merged.sessions = oks.map((x) => ({ key: x.sx.session, label: x.sx.sessionLabel, window: `${x.sx.open} - ${x.sx.tradeEnd} ${x.sx.tz}`, dayPnl: x.d.dayPnl, trades: x.d.totalTrades, closeReason: x.d.closeReason }));
+    if (input.includeEvents) {
+      merged.events = oks.flatMap((x) => (x.d.events || []).map((e) => ({ ...e, session: x.sx.sessionLabel })));
+      const ch = oks.flatMap((x) => (x.d.charts || []).map((c) => (c && c.title ? { ...c, title: `${x.sx.sessionLabel} · ${c.title}` } : c)));
+      if (ch.length) merged.charts = ch;
+    }
+    days.push(merged);
+  }
+  const first = runs[0].r;
+  const tradingDays = days.filter((d) => d.status !== "holiday");
+  return {
+    success: !(tradingDays.length > 0 && tradingDays.every((d) => d.status === "error")),
+    days,
+    errors: runs.flatMap(({ sx, r }) => r.errors.map((e) => ({ ...e, session: sx.sessionLabel }))),
+    logs: runs.flatMap(({ r }) => r.logs),
+    meta: { ...first.meta, sessions: runs.map(({ sx }) => `${sx.sessionLabel} ${sx.open} - ${sx.tradeEnd} ${sx.tz}`), apiCalls: runs.reduce((t, x) => t + (x.r.meta?.apiCalls || 0), 0) },
+  };
+}
+
+async function runDaysOnce(input, SimClass, label, hooks = {}) {
   const started = Date.now();
   const mk = input.mk || NIFTY_MARKET;
   // a strategy takes part in a market once it reads its clock and contract from ctx.market (SimClass.gold = true)

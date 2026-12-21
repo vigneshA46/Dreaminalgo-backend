@@ -451,7 +451,7 @@ export async function runNiftyHullMaOptionBuyingBacktest(input) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.lots ?? LOTS,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         indicator: `Hull MA ${HMA_PERIOD} (wma ${Math.round(HMA_PERIOD / 2)}, ${HMA_PERIOD}, ${Math.round(Math.sqrt(HMA_PERIOD))}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so it is warmed up`,
         candleMinutes: rules.timeframe,
         strike: mk.gold ? "not used (gold has no strikes)" : `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STRIKE_STEP}), nearest weekly expiry`,

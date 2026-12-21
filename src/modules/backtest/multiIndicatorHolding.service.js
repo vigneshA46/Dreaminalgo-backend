@@ -475,7 +475,7 @@ export async function runMultiIndicatorHoldingBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: mk.lotSize,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         candleMinutes: rules.timeframe,
         indicators: `EMA ${rules.emaFast} / ${rules.emaSlow}, MACD (${rules.macd.fast}, ${rules.macd.slow}, ${rules.macd.signal}), Supertrend (${rules.supertrend.period}, ${rules.supertrend.factor}), RSI ${rules.rsi.length} against ${rules.rsi.level} on the NIFTY chart`,
         entry: "EMA crossover, then the first candle close where all four agree (CE buy side, PE sell side)",

@@ -775,7 +775,7 @@ export async function runNiftySdFibBuyAboveStBacktest(input) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.gold ? mk.lots : LOTS,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         entryCandleMinutes: rules.entryTf,
         exitCandleMinutes: rules.exitTf,
         candleMinutes: rules.exitTf,

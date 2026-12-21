@@ -551,7 +551,7 @@ export async function runNiftyRsiEmaCrossoverBacktest(input) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.lots ?? 1,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         candleMinutes: rules.timeframe,
         strike:
           mk.gold ? "not used (gold has no strikes)" : rules.strikeMode === "ltp"

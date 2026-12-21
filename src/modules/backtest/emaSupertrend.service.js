@@ -217,7 +217,7 @@ export async function runEmaStFamily(input, cfg) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.lots ?? LOTS,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         indicator: `EMA ${FAST}, EMA ${SLOW} and Supertrend (${ST_PERIOD}, ${ST_FACTOR}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so they are warmed up`,
         candleMinutes: rules.timeframe,
         strike: mk.gold ? "not used (gold has no strikes)" : `${strikeLabel(rules.strikeOffset)} from the signal candle close (ATM = nearest ${STEP}), nearest weekly expiry`,

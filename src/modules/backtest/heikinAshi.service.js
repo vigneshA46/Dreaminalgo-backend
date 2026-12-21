@@ -178,10 +178,10 @@ export function haRules(raw = {}, mk = null) {
       tradeTarget: merged.tradeTarget,
       trail: ["points", "mtm"].includes(trailMode) ? merged.trail : { mode: "off" },
       confirm: { type: confirmType === "vwap" ? "vwap" : "off" },
-      startLot: 1,
-      maxLot: 1,
+      startLot: mk?.gold ? mk.lots : 1, // gold: your gold lots (the ladder is in real lots)
+      maxLot: mk?.gold ? mk.lots : 1,
       lotIncrease: { enabled: false, value: 1 },
-    });
+    }, mk);
   } catch (e) {
     errors.push(...(Array.isArray(e.details) ? e.details : [e.message]));
   }
@@ -577,7 +577,7 @@ export async function runHeikinAshiBacktest(input) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.lots ?? 1,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         description:
           mk.gold
             ? "Heikin Ashi of gold: a green candle with open = low buys gold (BUY), a red candle with open = high sells it (SELL), at the next candle's open"

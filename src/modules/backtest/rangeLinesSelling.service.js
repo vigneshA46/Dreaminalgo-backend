@@ -99,6 +99,7 @@ export const validateRangeLinesOptions = (options) => {
 };
 
 export class RangeLinesDaySim {
+  static usesRange = true;
   static needsPrev = false;
   static needsIndex = true;
   static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
@@ -488,7 +489,7 @@ export async function runNiftyRangeLinesSellingBacktest(input) {
         toDate: input.toDate,
         lotSize: mk.lotSize,
         lots: mk.lots ?? 1,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         position: mk.gold ? "a close above the top line goes long gold, a close below the bottom line goes short gold" : "SELL (short) 1 lot of each option",
         candleMinutes: rules.timeframe,
         markingCandle: `${mk.gold ? "Gold" : "NIFTY"} 5-min candle ${mk.gold ? `${mk.open}-${toHHMM(toMin(mk.open) + 5)} (the first 5 minutes of your window)` : "09:55-10:00"}: top line = larger of open / close, bottom line = smaller; its close gives ATM`,

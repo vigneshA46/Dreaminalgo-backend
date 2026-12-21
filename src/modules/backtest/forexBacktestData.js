@@ -46,11 +46,41 @@ export class ForexData {
     return out;
   }
 
+  /** one stored UTC day (cached) */
+  async utcDay(day) {
+    const key = `u${day}`;
+    if (!this.mem.has(key)) {
+      this.calls += 1;
+      this.mem.set(key, await forexDayBars("xauusd", day));
+    }
+    return this.mem.get(key);
+  }
+
+  /** one day of the run's clock: the stored UTC bars shifted by the timezone, keyed by local HH:MM, inside the window */
   async bars(day) {
     const key = `w${day}`;
     if (!this.mem.has(key)) {
-      this.calls += 1;
-      this.mem.set(key, this.window(await forexDayBars("xauusd", day)));
+      const off = this.mk.tzOffset || 0;
+      let all;
+      if (!off) all = await this.utcDay(day);
+      else {
+        // local day D = UTC [D 00:00 - off, D 24:00 - off): the evening of one UTC day and the start of the next
+        const earlier = off > 0 ? addDays(day, -1) : day;
+        const later = off > 0 ? day : addDays(day, 1);
+        const a = await this.utcDay(earlier);
+        const b = await this.utcDay(later);
+        all = {};
+        const put = (src, shiftDays) => {
+          for (const [t, bar] of Object.entries(src)) {
+            const m = Number(t.slice(0, 2)) * 60 + Number(t.slice(3)) + shiftDays * 1440 + off;
+            if (m < 0 || m >= 1440) continue;
+            all[`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`] = bar;
+          }
+        };
+        put(a, off > 0 ? -1 : 0);
+        put(b, off > 0 ? 0 : 1);
+      }
+      this.mem.set(key, this.window(all));
     }
     return this.mem.get(key);
   }

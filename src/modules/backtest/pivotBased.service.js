@@ -106,7 +106,8 @@ const atPath = (p, t) => {
 // =========================
 
 /** request body "options" -> rules; throws BacktestError(400) with a list of messages */
-export function pivotRules(raw = {}) {
+export function pivotRules(raw = {}, mk = null) {
+  const gold = !!mk?.gold;
   const o = raw && typeof raw === "object" ? raw : {};
   const D = PIVOT_DEFAULTS;
   const errors = [];
@@ -183,11 +184,18 @@ export function pivotRules(raw = {}) {
   }
 
   // lots
-  const startLot = num(o.startLot === undefined ? D.startLot : o.startLot, "options.startLot", { min: 1, max: 100, int: true });
-  const maxLot = num(o.maxLot === undefined ? D.maxLot : o.maxLot, "options.maxLot", { min: 1, max: 200, int: true });
+  // gold: the ladder is in real lots (0.01, 0.02 ... 100); NIFTY: whole lots
+  const lotNum = (v, label, hi) => {
+    if (!gold) return num(v, label, { min: 1, max: hi, int: true });
+    const n = num(v, label, { min: 0.01, max: hi });
+    if (Number.isFinite(n) && Math.abs(n * 100 - Math.round(n * 100)) > 1e-9) errors.push(`${label} must be in steps of 0.01 lot`);
+    return n;
+  };
+  const startLot = lotNum(o.startLot === undefined ? (gold ? mk.lots : D.startLot) : o.startLot, "options.startLot", 100);
+  const maxLot = lotNum(o.maxLot === undefined ? (gold ? 100 : D.maxLot) : o.maxLot, "options.maxLot", gold ? 100 : 200);
   if (Number.isFinite(startLot) && Number.isFinite(maxLot) && maxLot < startLot) errors.push("options.maxLot must be at least the start lot");
   const li = obj("lotIncrease");
-  const lotIncrease = toggled(li, "options.lotIncrease") ? num(li.value, "options.lotIncrease.value", { min: 1, max: 50, int: true }) : null;
+  const lotIncrease = toggled(li, "options.lotIncrease") ? lotNum(li.value, "options.lotIncrease.value", gold ? 100 : 50) : null;
   const lotEvery = num(o.lotIncreaseEvery === undefined ? D.lotIncreaseEvery : o.lotIncreaseEvery, "options.lotIncreaseEvery", { min: 1, max: 20, int: true });
 
   // trailing
@@ -243,9 +251,9 @@ export function pivotRules(raw = {}) {
   };
 }
 
-export const validatePivotBasedOptions = (options) => {
+export const validatePivotBasedOptions = (options, mk = null) => {
   validateSkipWeekdays(options);
-  pivotRules(options);
+  pivotRules(options, mk);
 };
 
 // =========================
@@ -293,8 +301,8 @@ export class PivotBasedDaySim {
   static indexHistoryDays = 4;
   static gold = true; // reads its clock and contract from ctx.market, so it also runs on gold
   /** options -> rules (the range strategy swaps in its own) */
-  static rulesFrom(options) {
-    return pivotRules(options);
+  static rulesFrom(options, mk) {
+    return pivotRules(options, mk);
   }
   static wantsPrev(options) {
     try {
@@ -325,7 +333,7 @@ export class PivotBasedDaySim {
     this.selectBar = this.mk.select; // the strike is picked on the close of this bar
     this.tradeStart = toHHMM(toMin(this.mk.select) + 1); // 09:17 on NIFTY
     // gold: one price series per side, so no strike choice / rolling; every "lot" of the ladder is your lot size
-    this.lotUnit = this.mk.gold ? this.mk.lots : 1;
+    this.lotUnit = 1; // gold: the ladder is already in real lots
     if (this.mk.gold) this.rules = { ...this.rules, roll: null, strikeMode: "offset" };
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
     this.dayClosed = false;
@@ -623,7 +631,7 @@ export class PivotBasedDaySim {
       side: leg.name,
       strike: leg.strike,
       lot: leg.lot,
-      quantity: leg.lot * leg.unitQty,
+      quantity: round(leg.lot * leg.unitQty, 2),
       entryTime: leg.entryTime,
       entryPrice: round(leg.entryPrice),
       exitTime: this.now,
@@ -675,7 +683,7 @@ export class PivotBasedDaySim {
       }
     } else if (stopKind) {
       leg.slStreak += 1;
-      if (r.lotIncrease !== null && leg.slStreak % r.lotEvery === 0) leg.lot = Math.min(leg.lot + r.lotIncrease, r.maxLot);
+      if (r.lotIncrease !== null && leg.slStreak % r.lotEvery === 0) leg.lot = round(Math.min(leg.lot + r.lotIncrease, r.maxLot), 2);
     }
   }
 
@@ -711,12 +719,18 @@ export class PivotBasedDaySim {
   }
 
   /** how the line stop works for this trade: a trade entered on a tick can have its own (point entry stop: tick N points beyond the line + candle close) */
+  /** the tick-entry stop is in force for the whole trade, or (scope "candle") only during the 1-minute candle of the entry */
+  tickStopOn(leg) {
+    const ps = this.rules.pointStop;
+    return !!ps && leg.entryType === "TICK" && (ps.scope !== "candle" || this.now === leg.entryTime);
+  }
+
   stopType(leg) {
-    return this.rules.pointStop && leg.entryType === "TICK" ? "both" : this.rules.slType;
+    return this.tickStopOn(leg) ? "both" : this.rules.slType;
   }
 
   stopBuffer(leg) {
-    return this.rules.pointStop && leg.entryType === "TICK" ? this.rules.pointStop.value : this.rules.slBuffer;
+    return this.tickStopOn(leg) ? this.rules.pointStop.value : this.rules.slBuffer;
   }
 
   onCandleClose(leg, candle, sig, opt) {
@@ -1182,7 +1196,7 @@ const describe = (rules) => {
 };
 
 export async function runPivotBasedBacktest(input) {
-  const rules = pivotRules(input.options);
+  const rules = pivotRules(input.options, input.mk);
   const mk = input.mk || NIFTY_MARKET;
   const inr = (x) => money(x, mk);
 
@@ -1215,7 +1229,7 @@ export async function runPivotBasedBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: mk.lotSize,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: "the lot ladder is in real lots", spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         mode: rules.mode,
         description: describe(rules),
         pivotDay: rules.pivotDay === "previous" ? "day before the previous trading day" : "previous trading day",

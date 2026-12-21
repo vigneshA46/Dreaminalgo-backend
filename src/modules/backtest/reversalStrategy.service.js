@@ -98,7 +98,7 @@ const trendOf = (dir) => (dir === null || dir === undefined ? null : dir === -1 
 // =========================
 
 /** request body "options" -> rules; throws BacktestError(400) with the messages */
-export function levelsRules(raw = {}) {
+export function levelsRules(raw = {}, mk = null) {
   const o = raw && typeof raw === "object" ? raw : {};
   const D = LEVELS_DEFAULTS;
   const errors = [];
@@ -200,7 +200,7 @@ export function levelsRules(raw = {}) {
   };
   let pivot = null;
   try {
-    pivot = pivotRules(forPivot);
+    pivot = pivotRules(forPivot, mk);
   } catch (e) {
     errors.push(...(Array.isArray(e.details) ? e.details : [e.message]));
   }
@@ -214,9 +214,9 @@ export function levelsRules(raw = {}) {
   };
 }
 
-export const validateLevelsOptions = (options) => {
+export const validateLevelsOptions = (options, mk = null) => {
   validateSkipWeekdays(options);
-  levelsRules(options);
+  levelsRules(options, mk);
 };
 
 // =========================
@@ -224,7 +224,7 @@ export const validateLevelsOptions = (options) => {
 // =========================
 
 async function buildLevelStore(input, dh, log) {
-  const rules = levelsRules(input.options);
+  const rules = levelsRules(input.options, input.mk);
   const lv = rules.levels;
   const startDay = addDays(input.fromDate, -(lv.lookbackMonths * 30 + 25));
   const days = [];
@@ -261,8 +261,8 @@ async function buildLevelStore(input, dh, log) {
 // =========================
 
 class LevelsDaySim extends PivotBasedDaySim {
-  static rulesFrom(options) {
-    return levelsRules(options);
+  static rulesFrom(options, mk) {
+    return levelsRules(options, mk);
   }
   static wantsPrev() {
     return false; // only the index is used
@@ -696,7 +696,7 @@ class LevelsDaySim extends PivotBasedDaySim {
 // =========================
 
 export async function runReversalLevelsBacktest(input) {
-  const rules = levelsRules(input.options);
+  const rules = levelsRules(input.options, input.mk);
   const lv = rules.levels;
   const mk = input.mk || NIFTY_MARKET;
   const inr = (x) => money(x, mk);
@@ -730,7 +730,7 @@ export async function runReversalLevelsBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: mk.lotSize,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: "the lot ladder is in real lots", spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         description: "support / resistance levels of the NIFTY index (4H / 1H swing pivots); bounce, breakout and retest trades are bought as CE / PE, the strike is chosen at the entry",
         levels: `${LEVEL_TFS.filter((t) => lv.useTf[t]).join(" + ")} pivots (${lv.pivotLeft} left / ${lv.pivotRight} right, ${lv.pivotSource}) of the last ${lv.lookbackMonths} month(s), ${lv.levelKind} only, merged within ${lv.mergePts} points, active within ±${lv.rangePts} points of the price` +
           `${lv.minPivots > 1 ? `, at least ${lv.minPivots} pivots` : ""}${lv.bothTfs ? ", seen on both timeframes" : ""}; 4H swing ${lv.swing["4H"].minSwing}/${lv.swing["4H"].major}, 1H swing ${lv.swing["1H"].minSwing}/${lv.swing["1H"].major}`,

@@ -73,7 +73,7 @@ const trendOf = (dir) => (dir === null || dir === undefined ? null : dir === -1 
 // =========================
 
 /** request body "options" -> rules; throws BacktestError(400) with the messages */
-export function stRules(raw = {}) {
+export function stRules(raw = {}, mk = null) {
   const o = raw && typeof raw === "object" ? raw : {};
   const D = ST_DEFAULTS;
   const errors = [];
@@ -112,7 +112,7 @@ export function stRules(raw = {}) {
   };
   let pivot = null;
   try {
-    pivot = pivotRules(forPivot);
+    pivot = pivotRules(forPivot, mk);
   } catch (e) {
     errors.push(...(Array.isArray(e.details) ? e.details : [e.message]));
   }
@@ -125,9 +125,9 @@ export function stRules(raw = {}) {
   };
 }
 
-export const validateSupertrendOptions = (options) => {
+export const validateSupertrendOptions = (options, mk = null) => {
   validateSkipWeekdays(options);
-  stRules(options);
+  stRules(options, mk);
 };
 
 // =========================
@@ -135,8 +135,8 @@ export const validateSupertrendOptions = (options) => {
 // =========================
 
 class SupertrendDaySim extends PivotBasedDaySim {
-  static rulesFrom(options) {
-    return stRules(options);
+  static rulesFrom(options, mk) {
+    return stRules(options, mk);
   }
   static wantsPrev() {
     return false; // only the index is used
@@ -353,7 +353,7 @@ class SupertrendDaySim extends PivotBasedDaySim {
 // =========================
 
 export async function runSupertrendStrategyBacktest(input) {
-  const rules = stRules(input.options);
+  const rules = stRules(input.options, input.mk);
   const mk = input.mk || NIFTY_MARKET;
   const inr = (x) => money(x, mk);
 
@@ -388,7 +388,7 @@ export async function runSupertrendStrategyBacktest(input) {
         fromDate: input.fromDate,
         toDate: input.toDate,
         lotSize: mk.lotSize,
-        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `each ladder lot = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
+        ...(mk.gold ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: "the lot ladder is in real lots", spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" } : {}),
         description: mk.gold ? "Supertrend of the gold price: bullish buys gold (BUY), bearish sells it (SELL)" : "Supertrend of the NIFTY index: bullish buys a CE, bearish buys a PE; the strike is chosen at the entry",
         supertrend: `Supertrend (${rules.stPeriod}, ${rules.stFactor}) on ${mk.gold ? "gold" : "NIFTY"} ${rules.timeframe}-min candles, previous days loaded so it is warmed up`,
         candleMinutes: rules.timeframe,

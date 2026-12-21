@@ -297,7 +297,7 @@ export async function runNiftyOptionPivotBufferBacktest(input) {
         lotSize: mk.lotSize,
         lots: LOTS,
         ...(mk.gold
-          ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} UTC`, lotUnit: `1 lot trade = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" }
+          ? { market: mk.label, currency: mk.currency, window: `${mk.open} - ${mk.tradeEnd} ${mk.tz || "UTC"}`, lotUnit: `1 lot trade = ${mk.lots} lot`, spreadCost: mk.spread > 0 ? `${mk.spread} points per trade` : "off" }
           : { targetLtp: TARGET_LTP, rollRange: [ROLL_LOWER, ROLL_UPPER], pickRange: [PICK_MIN, PICK_MAX] }),
         bufferPctOfGap: cfg.bufferPct * 100,
         targetPctOfGap: cfg.targetPct * 100,
