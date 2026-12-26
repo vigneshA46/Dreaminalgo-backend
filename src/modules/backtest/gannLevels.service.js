@@ -65,10 +65,10 @@ export const GANN_DEFAULTS = {
   secondEntryAboveOpen: false,
 };
 
-const HISTORY_DAYS = 4; // index mode: previous days the indicators are warmed up on
+export const HISTORY_DAYS = 4; // index mode: previous days the indicators are warmed up on
 
 /** the entry confirmations on one chart: feed every closed entry candle, ask which side the indicators are on */
-class Confirm {
+export class Confirm {
   constructor(rules) {
     this.rules = rules;
     this.n = 0;
@@ -133,6 +133,70 @@ class Confirm {
 /** the two lines from a day's first price */
 export const gannLines = (base) => ({ base: round(base), bullish: r2(base + base * BULL_PCT), bearish: r2(base - base * BEAR_PCT) });
 
+/** chart lines of the selected indicators over candle rows (history first); only the rows from `firstToday` on are returned */
+export function confirmLines(rules, rows, firstToday) {
+  const { ema, supertrend } = rules;
+  if (!ema && !supertrend) return [];
+  const c = new Confirm(rules);
+  const series = { a: [], b: [], st: [], trend: [] };
+  rows.forEach((r, i) => {
+    c.push(r);
+    if (i < firstToday) return;
+    if (ema) {
+      const ok = c.emaReady();
+      series.a.push(ok ? round(ema.mode === "single" ? c.e.period : c.e.fast) : null);
+      series.b.push(ok && ema.mode === "multiple" ? round(c.e.slow) : null);
+    }
+    series.st.push(supertrend && c.dir !== null ? round(c.stValue) : null);
+    series.trend.push(c.dir === -1 ? "#2f9e44" : "#e03131");
+  });
+  return [
+    ...(ema ? [{ name: ema.mode === "single" ? `EMA ${ema.period}` : `EMA ${ema.fast}`, color: "#f08c00", width: 1.4, values: series.a }] : []),
+    ...(ema?.mode === "multiple" ? [{ name: `EMA ${ema.slow}`, color: "#7048e8", width: 1.4, values: series.b }] : []),
+    ...(supertrend ? [{ name: `Supertrend (${supertrend.period}, ${supertrend.factor})`, color: "#2f9e44", width: 1.8, values: series.st, colors: series.trend }] : []),
+  ];
+}
+
+export const CONFIRM_DEFAULTS = {
+  supertrend: { enabled: false, period: 10, factor: 3 },
+  ema: { enabled: false, mode: "single", period: 20, fast: 9, slow: 21 },
+  secondEntryAboveOpen: false,
+};
+
+/** the entry confirmation options (Supertrend, EMA, second entry above the day open); `pick(key)` reads an option or its default */
+export function parseConfirm(pick, errors) {
+  const block = (k) => {
+    const v = pick(k);
+    if (!v || typeof v !== "object" || typeof v.enabled !== "boolean") {
+      errors.push(`options.${k}.enabled must be true or false`);
+      return null;
+    }
+    return v;
+  };
+  const whole = (v, name, min, max) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < min || n > max) errors.push(`${name} must be a whole number from ${min} to ${max}`);
+    return n;
+  };
+  let supertrend = null;
+  const st = block("supertrend");
+  if (st?.enabled) {
+    supertrend = { period: whole(st.period, "options.supertrend.period", 1, 100), factor: Number(st.factor) };
+    if (!(supertrend.factor > 0 && supertrend.factor <= 20)) errors.push("options.supertrend.factor must be a number above 0 and up to 20");
+  }
+  let ema = null;
+  const em = block("ema");
+  if (em?.enabled) {
+    const emode = String(em.mode).toLowerCase();
+    if (!["single", "multiple"].includes(emode)) errors.push("options.ema.mode must be single or multiple");
+    ema = emode === "single" ? { mode: "single", period: whole(em.period, "options.ema.period", 1, 400) } : { mode: "multiple", fast: whole(em.fast, "options.ema.fast", 1, 400), slow: whole(em.slow, "options.ema.slow", 2, 400) };
+    if (ema.mode === "multiple" && ema.fast >= ema.slow) errors.push("options.ema.fast must be smaller than options.ema.slow");
+  }
+  if (typeof pick("secondEntryAboveOpen") !== "boolean") errors.push("options.secondEntryAboveOpen must be true or false");
+  const secondEntryAboveOpen = pick("secondEntryAboveOpen") === true;
+  return { supertrend, ema, secondEntryAboveOpen };
+}
+
 /** options -> day limits + the strategy settings; throws BacktestError(400) with the messages */
 export function gannRules(raw = {}) {
   const o = raw && typeof raw === "object" ? raw : {};
@@ -170,35 +234,7 @@ export function gannRules(raw = {}) {
   const tradeTarget = toggled("tradeTarget", "points above 0", (n) => Number.isFinite(n) && n > 0);
   const tradeSl = toggled("tradeSl", "points above 0", (n) => Number.isFinite(n) && n > 0);
   const maxTrades = toggled("maxTrades", "a whole number from 1 to 100", (n) => Number.isInteger(n) && n >= 1 && n <= 100);
-  const block = (k) => {
-    const v = pick(k);
-    if (!v || typeof v !== "object" || typeof v.enabled !== "boolean") {
-      errors.push(`options.${k}.enabled must be true or false`);
-      return null;
-    }
-    return v;
-  };
-  const whole = (v, name, min, max) => {
-    const n = Number(v);
-    if (!Number.isInteger(n) || n < min || n > max) errors.push(`${name} must be a whole number from ${min} to ${max}`);
-    return n;
-  };
-  let supertrend = null;
-  const st = block("supertrend");
-  if (st?.enabled) {
-    supertrend = { period: whole(st.period, "options.supertrend.period", 1, 100), factor: Number(st.factor) };
-    if (!(supertrend.factor > 0 && supertrend.factor <= 20)) errors.push("options.supertrend.factor must be a number above 0 and up to 20");
-  }
-  let ema = null;
-  const em = block("ema");
-  if (em?.enabled) {
-    const emode = String(em.mode).toLowerCase();
-    if (!["single", "multiple"].includes(emode)) errors.push("options.ema.mode must be single or multiple");
-    ema = emode === "single" ? { mode: "single", period: whole(em.period, "options.ema.period", 1, 400) } : { mode: "multiple", fast: whole(em.fast, "options.ema.fast", 1, 400), slow: whole(em.slow, "options.ema.slow", 2, 400) };
-    if (ema.mode === "multiple" && ema.fast >= ema.slow) errors.push("options.ema.fast must be smaller than options.ema.slow");
-  }
-  if (typeof pick("secondEntryAboveOpen") !== "boolean") errors.push("options.secondEntryAboveOpen must be true or false");
-  const secondEntryAboveOpen = pick("secondEntryAboveOpen") === true;
+  const { supertrend, ema, secondEntryAboveOpen } = parseConfirm(pick, errors);
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
   return { ...day, timeframe, mode, strikeMode, strikeOffset, ltpMode, ltpValue, tradeTarget, tradeSl, maxTrades, supertrend, ema, secondEntryAboveOpen };
 }
@@ -542,6 +578,19 @@ class GannDaySim {
   }
 
   // ---------- report ----------
+
+  indexIndicatorLines() {
+    if (!this.confirming) return [];
+    const tf = this.rules.timeframe;
+    const past = this.history.flatMap((d) => buildCandles(d.bars, tf, this.mk.open, this.mk.dataEnd));
+    const today = buildCandles(this.index, tf, this.mk.open, this.mk.dataEnd);
+    return this.indicatorLines([...past, ...today], past.length);
+  }
+
+  /** indicator lines of a chart for the candles of one chart (history first, only today's rows are returned) */
+  indicatorLines(rows, firstToday) {
+    return confirmLines(this.rules, rows, firstToday);
+  }
 
   indexIndicatorLines() {
     if (!this.confirming) return [];

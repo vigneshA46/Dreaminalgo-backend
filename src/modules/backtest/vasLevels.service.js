@@ -15,6 +15,9 @@
  *       the next minute) or, tick based, a tick at the SL line. Day MTM target / day SL (CE + PE together, points or money),
  *       trades per side, max trades per day, square off at the trade end.
  * Re-entry: after an exit a side enters again only once a candle has closed back at or behind its ENTRY line first.
+ * Optional entry confirmations (Supertrend, EMA single / multiple) on the entry-timeframe candles of the deciding chart and the
+ * "second entry above the day open" rule: same as Gann_levels_strategy (see gannLevels.service.js). A tick entry (point entry)
+ * uses the indicator state of the last closed entry candle. Option mode also draws the NIFTY (gold) chart with its own lines.
  * Optional:
  *   trailing SL  : once the profit from the entry reaches `start` points the SL is at entry + start - `points`, and it moves up
  *                  another `points` for every further full `points` of profit. It is checked like the SL (close or tick based).
@@ -30,6 +33,8 @@ import { runDays, summarize } from "./backtestRunner.js";
 import { aggregateBars, indexChart, indexMarkers, optionMarkers, optionTradeCharts, cleanCandles } from "./charts.js";
 import { parseDayLimits, limitHit, limitLevels, limitParams } from "./dayLimits.js";
 import { parseStrike, strikeLabel } from "./firstCandleLine.service.js";
+import { buildCandles } from "./emaRetest.service.js";
+import { Confirm, HISTORY_DAYS, CONFIRM_DEFAULTS, parseConfirm, confirmLines } from "./gannLevels.service.js";
 
 const TF_MINUTES = [1, 3, 5, 15];
 const STRIKE_STEP = 50;
@@ -60,6 +65,7 @@ export const VAS_DEFAULTS = {
   pointEntry: { enabled: false, value: 8 }, // points beyond the ENTRY line
   pointExit: { enabled: false, value: 8 }, // points back across the ENTRY line
   retest: false,
+  ...CONFIRM_DEFAULTS,
 };
 
 /** options -> day limits + the strategy settings; throws BacktestError(400) with the messages */
@@ -117,8 +123,9 @@ export function vasRules(raw = {}) {
   }
   if (typeof pick("retest") !== "boolean") errors.push("options.retest must be true or false");
   const retest = pick("retest") === true && pointEntry === null; // point entry replaces the retest
+  const { supertrend, ema, secondEntryAboveOpen } = parseConfirm(pick, errors);
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
-  return { ...day, pointEntry, pointExit, trailing, retest, entryTimeframe, exitTimeframe, mode, slType, strikeMode, strikeOffset, ltpMode, ltpValue, tradeTarget, tradeSl, tradesPerSide, maxTrades };
+  return { ...day, supertrend, ema, secondEntryAboveOpen, pointEntry, pointExit, trailing, retest, entryTimeframe, exitTimeframe, mode, slType, strikeMode, strikeOffset, ltpMode, ltpValue, tradeTarget, tradeSl, tradesPerSide, maxTrades };
 }
 
 export const validateVasOptions = (options) => {
@@ -150,6 +157,14 @@ class VasDaySim {
     this.firstTick = toHHMM(toMin(this.mk.open) + REF_BARS); // earliest tick entry (the lines exist from here)
     this.data = todayData;
     this.index = indexBars || {};
+    this.confirming = this.rules.supertrend !== null || this.rules.ema !== null;
+    this.history = ctx?.history || [];
+    this.conf = null; // index mode: the confirmations of the index chart
+    this.dayOpenIdx = this.index[this.mk.open]?.[0];
+    if (this.confirming && this.rules.mode === "index") {
+      this.conf = new Confirm(this.rules);
+      for (const d of this.history) for (const c of buildCandles(d.bars, this.rules.entryTimeframe, this.mk.open, this.mk.dataEnd)) this.conf.push(c);
+    }
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
     this.dayClosed = false;
     this.closeReason = null;
@@ -173,6 +188,9 @@ class VasDaySim {
       pnl: 0, pts: 0, ltp: 0, lot: this.lots, position: false, entryPrice: null, entryTime: null, entryReason: null,
       targetLevel: null, slLevel: null, entryLevel: null,
       armed: true, // a candle close beyond the line is allowed to enter (after an exit: needs a close back behind the line first)
+      entries: 0,
+      dayOpen: null, // option mode: the option's open of the day
+      conf: this.confirming && this.rules.mode === "option" ? new Confirm(this.rules) : null,
       waiting: false, // retest: a candle closed beyond the line, waiting for price to come back to it
       ref: null, // price of the deciding chart at the entry (option price, or NIFTY in index mode)
       best: 0, // most points of profit seen on that chart since the entry
@@ -250,6 +268,7 @@ class VasDaySim {
       leg.strikesUsed.push(strike);
       leg.bars = bars;
       leg.levels = this.linesOf(bars, 3);
+      leg.dayOpen = bars[this.mk.open][0];
       leg.firstLevels = [["ENTRY", leg.levels.entry], ["TGT", leg.levels.target], ["SL", leg.levels.sl]].filter((x) => x[1] !== null);
       this.log("SELECT", `${side} ${strike} | ENTRY ${leg.levels.entry} | TGT ${leg.levels.target ?? "off"} | SL ${leg.levels.sl ?? "off"}`, { side, strike, levels: leg.levels });
     }
@@ -274,6 +293,7 @@ class VasDaySim {
       return false;
     }
     this.entries += 1;
+    leg.entries += 1;
     this.sideEntries[leg.name] += 1;
     const lv = this.levelsFor(leg.name, L);
     leg.position = true;
@@ -368,6 +388,20 @@ class VasDaySim {
     return null;
   }
 
+  /** the entry confirmations: every selected indicator on the side (sign +1 buy / -1 sell) */
+  confirmed(conf, sign) {
+    return !conf || conf.agrees(sign);
+  }
+
+  /** "second entry above the day open": later entries of a leg need the chart price on the right side of the day open */
+  aboveOpen(leg, sign, price, dayOpen) {
+    return !this.rules.secondEntryAboveOpen || leg.entries < 1 || dayOpen === null || dayOpen === undefined || sign * (price - dayOpen) > 0;
+  }
+
+  confText(conf) {
+    return conf ? ` | ${conf.label()} confirm` : "";
+  }
+
   canEnter() {
     return !this.dayClosed && this.now >= this.firstFill && this.now < this.mk.tradeEnd;
   }
@@ -376,12 +410,14 @@ class VasDaySim {
   onOptionCandle(leg, candle) {
     const { entry } = leg.levels;
     const c = candle.close;
+    leg.conf?.push(candle);
     if (c <= entry) {
       leg.armed = true;
       leg.waiting = false;
     }
     if (this.rules.pointEntry !== null) return; // entries come from ticks
     if (leg.position || !leg.armed || leg.tradingDisabled || !this.canEnter() || !(c > entry)) return;
+    if (!this.confirmed(leg.conf, 1) || !this.aboveOpen(leg, 1, c, leg.dayOpen)) return;
     if (this.rules.retest) {
       if (!leg.waiting) this.log("SIGNAL", `${leg.name} ${this.rules.entryTimeframe}-min close ${round(c)} > ENTRY ${entry}, waiting for the retest`, { side: leg.name });
       leg.waiting = true;
@@ -389,7 +425,7 @@ class VasDaySim {
     }
     const bar = leg.bars?.[this.now];
     if (!bar) return;
-    this.open(leg, bar[0], `${this.rules.entryTimeframe}-min close ${round(c)} > ENTRY ${entry}`, leg.levels, bar[0]);
+    this.open(leg, bar[0], `${this.rules.entryTimeframe}-min close ${round(c)} > ENTRY ${entry}${this.confText(leg.conf)}`, leg.levels, bar[0]);
   }
 
   /** an EXIT-timeframe candle of the deciding chart closed: close based SL / trailing SL */
@@ -408,6 +444,7 @@ class VasDaySim {
   onIndexCandle(candle) {
     const L = this.lines;
     const c = candle.close;
+    this.conf?.push(candle);
     this.legs.CE.armed = this.legs.CE.armed || c <= L.entry;
     this.legs.PE.armed = this.legs.PE.armed || c >= L.entry;
     if (c <= L.entry) this.legs.CE.waiting = false;
@@ -418,7 +455,8 @@ class VasDaySim {
     if (!side) return;
     const leg = this.legs[side];
     if (leg.tradingDisabled) return;
-    const why = `${this.name} ${this.rules.entryTimeframe}-min close ${round(c)} ${side === "CE" ? ">" : "<"} ENTRY ${L.entry}`;
+    if (!this.confirmed(this.conf, side === "CE" ? 1 : -1) || !this.aboveOpen(leg, side === "CE" ? 1 : -1, c, this.dayOpenIdx)) return;
+    const why = `${this.name} ${this.rules.entryTimeframe}-min close ${round(c)} ${side === "CE" ? ">" : "<"} ENTRY ${L.entry}${this.confText(this.conf)}`;
     if (this.rules.retest) {
       if (!leg.waiting) this.log("SIGNAL", `${why}, waiting for the retest`, { side });
       leg.waiting = true;
@@ -584,12 +622,18 @@ class VasDaySim {
       const P = this.paths(leg, bar, ib).P;
       const level = retest ? d * L.entry : d * L.entry + pointEntry;
       const point = VasDaySim.reach(P, d, level, !retest);
+      if (point && !retest) {
+        // the signal of a retest was checked at its candle close; a point entry is checked now (last closed candle)
+        const conf = index ? this.conf : leg.conf;
+        const price = d * level;
+        if (!this.confirmed(conf, d) || !this.aboveOpen(leg, d, price, index ? this.dayOpenIdx : leg.dayOpen)) continue;
+      }
       if (point) found.push({ leg, L, P, point, level: round(d * level, 4) });
     }
     found.sort((a, b) => a.point.i - b.point.i || a.point.f - b.point.f);
     for (const { leg, L, P, point, level } of found) {
       const ref = round(VasDaySim.at(P, point.i, point.f), 4);
-      const what = retest ? `retest of ENTRY ${L.entry}` : `${pointEntry} points beyond ENTRY ${L.entry}`;
+      const what = `${retest ? `retest of ENTRY ${L.entry}` : `${pointEntry} points beyond ENTRY ${L.entry}`}${this.confText(index ? this.conf : leg.conf)}`;
       let Q;
       if (index) {
         const pick = this.contractFor(leg.name, level);
@@ -670,6 +714,14 @@ class VasDaySim {
 
   // ---------- report ----------
 
+  indexIndicatorLines() {
+    if (!this.confirming) return [];
+    const tf = this.rules.entryTimeframe;
+    const past = this.history.flatMap((d) => buildCandles(d.bars, tf, this.mk.open, this.mk.dataEnd));
+    const today = buildCandles(this.index, tf, this.mk.open, this.mk.dataEnd);
+    return confirmLines(this.rules, [...past, ...today], past.length);
+  }
+
   dayExtras() {
     const { entryTimeframe: tf, mode } = this.rules;
     const charts = [];
@@ -693,8 +745,23 @@ class VasDaySim {
         }),
         ...optionTradeCharts(this.data, this.trades, tf, this.mk)
       );
+      charts[0].lines = this.indexIndicatorLines();
     } else {
       levels = { CE: this.legs.CE.levels, PE: this.legs.PE.levels };
+      const IL = this.linesOf(this.index, 3);
+      if (IL) {
+        // the index chart with its own lines, for reference (the trades are on the option charts)
+        charts.push(
+          indexChart({
+            title: `${this.name} ${tf}-min · VAS lines (reference)`,
+            subtitle: `${this.name} chart with the lines of its own first 5-minute candle; the entries are taken on the option charts`,
+            tf,
+            rows: aggregateBars(this.index, tf, this.mk.open, this.mk.dataEnd),
+            levels: [...lvl(IL, false, "CE "), ...lvl(IL, true, "PE ").slice(1)],
+            markers: indexMarkers(this.trades),
+          })
+        );
+      }
       for (const side of ["CE", "PE"]) {
         const leg = this.legs[side];
         if (!leg.strike) continue;
@@ -704,7 +771,7 @@ class VasDaySim {
           subtitle: "orange = ENTRY (a candle closing above it buys), green = target, red = SL",
           tf,
           candles: cleanCandles(aggregateBars(leg.bars, tf, this.mk.open, this.mk.dataEnd)),
-          lines: [],
+          lines: confirmLines(this.rules, buildCandles(leg.bars, tf, this.mk.open, this.mk.dataEnd), 0),
           levels: lvl(leg.levels, false),
           markers: optionMarkers(this.trades.filter((t) => t.side === side)),
         });
@@ -774,6 +841,8 @@ export async function runVasLevelsBacktest(input) {
           : `${strikeLabel(rules.strikeOffset)}, ${index ? "picked at the entry from the NIFTY candle close" : `from the NIFTY ${mk.open} 1-min close, fixed all day`}`,
         tradeTarget: rules.tradeTarget === null ? "off" : `${rules.tradeTarget} ${index ? `${chart} points (tick)` : `${unit} on the ${mk.gold ? "price" : "option"} (tick)`}`,
         tradeSl: rules.tradeSl === null ? "off" : `${rules.tradeSl} ${index ? `${chart} points` : unit}, ${rules.slType === "close" ? `${rules.exitTimeframe}-min candle close beyond the SL line` : "tick at the SL line"}`,
+        confirmation: rules.supertrend || rules.ema ? `${[rules.ema ? (rules.ema.mode === "single" ? `EMA ${rules.ema.period} (close above it)` : `EMA ${rules.ema.fast} above EMA ${rules.ema.slow}`) : null, rules.supertrend ? `Supertrend (${rules.supertrend.period}, ${rules.supertrend.factor}) up` : null].filter(Boolean).join(" and ")} on the ${index ? chart : "option's"} ${rules.entryTimeframe}-min chart${index ? ", warmed up on the previous days" : ", from the day's first candle"}` : "off",
+        secondEntryAboveOpen: rules.secondEntryAboveOpen ? "a leg's later entries also need the price above the chart's day open (index PE: below it)" : "off",
         trailingSl: rules.trailing ? `from +${rules.trailing.start} points, steps of ${rules.trailing.points}, ${rules.slType} based` : "off",
         pointExit: rules.pointExit === null ? "off" : `tick ${rules.pointExit} points back across ENTRY`,
         tradesPerSide: rules.tradesPerSide === null ? "no limit" : rules.tradesPerSide,
@@ -791,7 +860,9 @@ export async function runVasLevelsBacktest(input) {
     };
   };
 
-  const run = await runDays(input, VasDaySim, "vas levels", { assemble });
+  // index mode with indicators: the NIFTY chart is warmed up on the previous days
+  const Sim = rules.mode === "index" && (rules.supertrend || rules.ema) ? class extends VasDaySim { static indexHistoryDays = HISTORY_DAYS; } : VasDaySim;
+  const run = await runDays(input, Sim, "vas levels", { assemble });
   const out = assemble(run);
   if (run.cancelled) out.cancelled = true;
   if (input.onUpdate) input.onUpdate({ result: out, progress: { done: run.doneDays, total: run.totalDays, date: null } });
