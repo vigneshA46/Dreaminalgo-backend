@@ -15,6 +15,17 @@
  * Re-entry: after any exit a side enters again only once a candle has closed back at or below the bullish line (bearish
  *           line: at or above it), then closes beyond it again.
  * The Black-Scholes premium, expiry and ticker parts of the indicator are not used: the option prices come from the data.
+ *
+ * Optional entry confirmations (a candle close beyond the line AND every selected indicator on the same side), computed on the
+ * chart that decides the entry (the option itself in option mode, the NIFTY / gold chart in index mode), on the entry candles:
+ *   Supertrend (period, factor) : up for a buy, down for a sell (index PE)
+ *   EMA single                  : close above the EMA (index PE: below it)
+ *   EMA multiple                : fast EMA above slow EMA (index PE: below it)
+ * Index mode warms the indicators up on the previous days; option mode starts at the day's first candle, so an entry waits until
+ * the indicator has enough candles.
+ * "Second entry above the day open": from a leg's second entry of the day on, the candle must also close above the chart's day
+ * open (index PE: below it).
+ * Option mode also draws the NIFTY (gold) chart with the same lines, as a reference.
  */
 
 import { round, minutesBetween, BacktestError } from "./backtest.service.js";
@@ -23,6 +34,8 @@ import { runDays, summarize } from "./backtestRunner.js";
 import { aggregateBars, indexChart, indexMarkers, optionMarkers, optionTradeCharts, cleanCandles } from "./charts.js";
 import { parseDayLimits, limitHit, limitLevels, limitParams } from "./dayLimits.js";
 import { parseStrike, strikeLabel } from "./firstCandleLine.service.js";
+import { buildCandles } from "./emaRetest.service.js";
+import { newSt, stStep } from "./supertrend.js";
 
 const TF_MINUTES = [1, 3, 5, 15];
 const STRIKE_STEP = 50;
@@ -47,7 +60,75 @@ export const GANN_DEFAULTS = {
   tradeTarget: { enabled: true, value: 20 }, // option points above the entry
   tradeSl: { enabled: true, value: 10 }, // option points below the entry
   maxTrades: { enabled: false, value: 4 },
+  supertrend: { enabled: false, period: 10, factor: 3 },
+  ema: { enabled: false, mode: "single", period: 20, fast: 9, slow: 21 },
+  secondEntryAboveOpen: false,
 };
+
+const HISTORY_DAYS = 4; // index mode: previous days the indicators are warmed up on
+
+/** the entry confirmations on one chart: feed every closed entry candle, ask which side the indicators are on */
+class Confirm {
+  constructor(rules) {
+    this.rules = rules;
+    this.n = 0;
+    this.st = newSt();
+    this.dir = null;
+    this.stValue = null;
+    this.e = { period: null, fast: null, slow: null };
+    this.close = null;
+  }
+
+  push(c) {
+    const { ema, supertrend } = this.rules;
+    this.n += 1;
+    this.close = c.close;
+    const step = (key, n) => {
+      const a = 2 / (n + 1);
+      this.e[key] = this.e[key] === null ? c.close : a * c.close + (1 - a) * this.e[key];
+    };
+    if (ema) {
+      if (ema.mode === "single") step("period", ema.period);
+      else {
+        step("fast", ema.fast);
+        step("slow", ema.slow);
+      }
+    }
+    if (supertrend) {
+      const r = stStep(this.st, c, supertrend.period, supertrend.factor);
+      this.dir = r.dir;
+      this.stValue = r.value;
+    }
+  }
+
+  emaReady() {
+    const { ema } = this.rules;
+    return this.n >= (ema.mode === "single" ? ema.period : ema.slow);
+  }
+
+  /** +1 / -1 for every selected indicator, null while it is not ready */
+  sides() {
+    const { ema, supertrend } = this.rules;
+    const out = {};
+    if (ema) out.EMA = !this.emaReady() ? null : ema.mode === "single" ? Math.sign(this.close - this.e.period) : Math.sign(this.e.fast - this.e.slow);
+    if (supertrend) out.Supertrend = this.dir === null ? null : this.dir === -1 ? 1 : -1;
+    return out;
+  }
+
+  /** do all selected indicators agree with side (+1 buy, -1 sell)? */
+  agrees(side) {
+    const v = Object.values(this.sides());
+    return v.every((x) => x === side);
+  }
+
+  label() {
+    const { ema, supertrend } = this.rules;
+    return [
+      ...(ema ? [ema.mode === "single" ? `EMA ${ema.period}` : `EMA ${ema.fast} / ${ema.slow}`] : []),
+      ...(supertrend ? [`Supertrend (${supertrend.period}, ${supertrend.factor})`] : []),
+    ].join(" + ");
+  }
+}
 
 /** the two lines from a day's first price */
 export const gannLines = (base) => ({ base: round(base), bullish: r2(base + base * BULL_PCT), bearish: r2(base - base * BEAR_PCT) });
@@ -89,8 +170,37 @@ export function gannRules(raw = {}) {
   const tradeTarget = toggled("tradeTarget", "points above 0", (n) => Number.isFinite(n) && n > 0);
   const tradeSl = toggled("tradeSl", "points above 0", (n) => Number.isFinite(n) && n > 0);
   const maxTrades = toggled("maxTrades", "a whole number from 1 to 100", (n) => Number.isInteger(n) && n >= 1 && n <= 100);
+  const block = (k) => {
+    const v = pick(k);
+    if (!v || typeof v !== "object" || typeof v.enabled !== "boolean") {
+      errors.push(`options.${k}.enabled must be true or false`);
+      return null;
+    }
+    return v;
+  };
+  const whole = (v, name, min, max) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < min || n > max) errors.push(`${name} must be a whole number from ${min} to ${max}`);
+    return n;
+  };
+  let supertrend = null;
+  const st = block("supertrend");
+  if (st?.enabled) {
+    supertrend = { period: whole(st.period, "options.supertrend.period", 1, 100), factor: Number(st.factor) };
+    if (!(supertrend.factor > 0 && supertrend.factor <= 20)) errors.push("options.supertrend.factor must be a number above 0 and up to 20");
+  }
+  let ema = null;
+  const em = block("ema");
+  if (em?.enabled) {
+    const emode = String(em.mode).toLowerCase();
+    if (!["single", "multiple"].includes(emode)) errors.push("options.ema.mode must be single or multiple");
+    ema = emode === "single" ? { mode: "single", period: whole(em.period, "options.ema.period", 1, 400) } : { mode: "multiple", fast: whole(em.fast, "options.ema.fast", 1, 400), slow: whole(em.slow, "options.ema.slow", 2, 400) };
+    if (ema.mode === "multiple" && ema.fast >= ema.slow) errors.push("options.ema.fast must be smaller than options.ema.slow");
+  }
+  if (typeof pick("secondEntryAboveOpen") !== "boolean") errors.push("options.secondEntryAboveOpen must be true or false");
+  const secondEntryAboveOpen = pick("secondEntryAboveOpen") === true;
   if (errors.length) throw new BacktestError("Invalid options", 400, errors);
-  return { ...day, timeframe, mode, strikeMode, strikeOffset, ltpMode, ltpValue, tradeTarget, tradeSl, maxTrades };
+  return { ...day, timeframe, mode, strikeMode, strikeOffset, ltpMode, ltpValue, tradeTarget, tradeSl, maxTrades, supertrend, ema, secondEntryAboveOpen };
 }
 
 export const validateGannOptions = (options) => {
@@ -116,6 +226,7 @@ class GannDaySim {
     this.name = this.mk.gold ? "Gold" : "NIFTY";
     this.data = todayData;
     this.index = indexBars || {};
+    this.confirming = this.rules.supertrend !== null || this.rules.ema !== null;
     this.legs = { CE: this.initLeg("CE"), PE: this.initLeg("PE") };
     this.dayClosed = false;
     this.closeReason = null;
@@ -128,6 +239,12 @@ class GannDaySim {
     this.maxLogged = false;
     this.lines = null; // index mode: lines of the NIFTY
     this.ix = { bucket: null, candle: null };
+    this.conf = null; // index mode: the confirmations of the index chart
+    this.history = ctx?.history || [];
+    if (this.confirming && this.rules.mode === "index") {
+      this.conf = new Confirm(this.rules);
+      for (const d of this.history) for (const c of buildCandles(d.bars, this.rules.timeframe, this.mk.open, this.mk.dataEnd)) this.conf.push(c);
+    }
   }
 
   initLeg(name) {
@@ -136,6 +253,8 @@ class GannDaySim {
       pnl: 0, pts: 0, ltp: 0, lot: this.lots, position: false, entryPrice: null, entryTime: null, entryReason: null,
       targetPrice: null, slPrice: null, entryLevel: null,
       armed: true, // a candle close beyond the line is allowed to enter (after an exit: needs a close back behind the line first)
+      entries: 0,
+      conf: this.confirming && this.rules.mode === "option" ? new Confirm(this.rules) : null,
       tradingDisabled: false,
     };
   }
@@ -209,6 +328,7 @@ class GannDaySim {
       return false;
     }
     this.entries += 1;
+    leg.entries += 1;
     leg.position = true;
     leg.entryPrice = price;
     leg.entryTime = this.now;
@@ -290,24 +410,30 @@ class GannDaySim {
   onOptionCandle(leg, candle) {
     const { bullish } = leg.levels;
     const c = candle.close;
+    leg.conf?.push(candle);
     if (c <= bullish) leg.armed = true;
     if (leg.position || !leg.armed || leg.tradingDisabled || this.dayClosed || this.now >= this.mk.tradeEnd) return;
     if (!(c > bullish)) return;
+    if (leg.conf && !leg.conf.agrees(1)) return; // the indicators do not confirm
+    if (this.rules.secondEntryAboveOpen && leg.entries >= 1 && !(c > leg.levels.base)) return;
     const bar = leg.bars?.[this.now];
     if (!bar) return;
-    this.open(leg, bar[0], `${this.rules.timeframe}-min close ${round(c)} > GANN BULLISH ${bullish}`, bullish);
+    this.open(leg, bar[0], `${this.rules.timeframe}-min close ${round(c)} > GANN BULLISH ${bullish}${leg.conf ? ` | ${leg.conf.label()} confirm` : ""}`, bullish);
   }
 
   /** index mode: a NIFTY candle closed */
   onIndexCandle(candle) {
     const { bullish, bearish } = this.lines;
     const c = candle.close;
+    this.conf?.push(candle);
     this.legs.CE.armed = this.legs.CE.armed || c <= bullish;
     this.legs.PE.armed = this.legs.PE.armed || c >= bearish;
     if (this.dayClosed || this.now >= this.mk.tradeEnd || Object.values(this.legs).some((l) => l.position)) return;
     const side = c > bullish && this.legs.CE.armed ? "CE" : c < bearish && this.legs.PE.armed ? "PE" : null;
     if (!side) return;
     const leg = this.legs[side];
+    if (this.conf && !this.conf.agrees(side === "CE" ? 1 : -1)) return; // the indicators do not confirm
+    if (this.rules.secondEntryAboveOpen && leg.entries >= 1 && !(side === "CE" ? c > this.lines.base : c < this.lines.base)) return;
     const strike = this.rules.strikeMode === "ltp" ? this.pickByLtp(side, this.now, 0) : this.strikeFor(side, c);
     const bars = strike === null ? null : this.data[side].get(strike);
     const bar = bars?.[this.now];
@@ -316,7 +442,7 @@ class GannDaySim {
       return;
     }
     const line = side === "CE" ? bullish : bearish;
-    const why = `${this.name} ${this.rules.timeframe}-min close ${round(c)} ${side === "CE" ? ">" : "<"} GANN ${side === "CE" ? "BULLISH" : "BEARISH"} ${line}`;
+    const why = `${this.name} ${this.rules.timeframe}-min close ${round(c)} ${side === "CE" ? ">" : "<"} GANN ${side === "CE" ? "BULLISH" : "BEARISH"} ${line}${this.conf ? ` | ${this.conf.label()} confirm` : ""}`;
     leg.strike = strike;
     leg.bars = bars;
     if (this.open(leg, bar[0], why, line)) leg.strikesUsed.push(strike);
@@ -417,6 +543,39 @@ class GannDaySim {
 
   // ---------- report ----------
 
+  indexIndicatorLines() {
+    if (!this.confirming) return [];
+    const tf = this.rules.timeframe;
+    const past = this.history.flatMap((d) => buildCandles(d.bars, tf, this.mk.open, this.mk.dataEnd));
+    const today = buildCandles(this.index, tf, this.mk.open, this.mk.dataEnd);
+    return this.indicatorLines([...past, ...today], past.length);
+  }
+
+  /** indicator lines of a chart for the candles of one chart (history first, only today's rows are returned) */
+  indicatorLines(rows, firstToday) {
+    const { ema, supertrend } = this.rules;
+    if (!ema && !supertrend) return [];
+    const c = new Confirm(this.rules);
+    const series = { a: [], b: [], st: [], trend: [] };
+    rows.forEach((r, i) => {
+      c.push(r);
+      const keep = i >= firstToday;
+      if (!keep) return;
+      if (ema) {
+        const ok = c.emaReady();
+        series.a.push(ok ? round(ema.mode === "single" ? c.e.period : c.e.fast) : null);
+        series.b.push(ok && ema.mode === "multiple" ? round(c.e.slow) : null);
+      }
+      series.st.push(supertrend && c.dir !== null ? round(c.stValue) : null);
+      series.trend.push(c.dir === -1 ? "#2f9e44" : "#e03131");
+    });
+    return [
+      ...(ema ? [{ name: ema.mode === "single" ? `EMA ${ema.period}` : `EMA ${ema.fast}`, color: "#f08c00", width: 1.4, values: series.a }] : []),
+      ...(ema?.mode === "multiple" ? [{ name: `EMA ${ema.slow}`, color: "#7048e8", width: 1.4, values: series.b }] : []),
+      ...(supertrend ? [{ name: `Supertrend (${supertrend.period}, ${supertrend.factor})`, color: "#2f9e44", width: 1.8, values: series.st, colors: series.trend }] : []),
+    ];
+  }
+
   dayExtras() {
     const { timeframe: tf, mode } = this.rules;
     const charts = [];
@@ -438,8 +597,27 @@ class GannDaySim {
         }),
         ...optionTradeCharts(this.data, this.trades, tf, this.mk)
       );
+      charts[0].lines = this.indexIndicatorLines();
     } else {
       levels = { CE: this.legs.CE.levels, PE: this.legs.PE.levels };
+      const openIdx = this.index?.[this.mk.open]?.[0];
+      if (openIdx) {
+        // the index chart with its own Gann lines, for reference (the trades are on the option charts)
+        const L = gannLines(openIdx);
+        charts.push(
+          indexChart({
+            title: `${this.name} ${tf}-min · Gann lines (reference)`,
+            subtitle: `${this.name} chart with the Gann lines of its own ${this.mk.open} open; the entries are taken on the option charts`,
+            tf,
+            rows: aggregateBars(this.index, tf, this.mk.open, this.mk.dataEnd),
+            levels: [
+              { name: `GANN BULLISH ${L.bullish}`, value: L.bullish, color: "#2f9e44" },
+              { name: `GANN BEARISH ${L.bearish}`, value: L.bearish, color: "#e03131" },
+            ],
+            markers: indexMarkers(this.trades),
+          })
+        );
+      }
       for (const side of ["CE", "PE"]) {
         const leg = this.legs[side];
         if (!leg.strike) continue;
@@ -450,7 +628,7 @@ class GannDaySim {
           subtitle: "green = GANN BULLISH (a candle closing above it buys), red dashed = GANN BEARISH (reference only)",
           tf,
           candles: cleanCandles(aggregateBars(leg.bars, tf, this.mk.open, this.mk.dataEnd)),
-          lines: [],
+          lines: this.indicatorLines(buildCandles(leg.bars, tf, this.mk.open, this.mk.dataEnd), 0),
           levels: [
             { name: `GANN BULLISH ${L.bullish}`, value: L.bullish, color: "#2f9e44" },
             { name: `GANN BEARISH ${L.bearish}`, value: L.bearish, color: "#e03131", dash: "4 4" },
@@ -519,6 +697,8 @@ export async function runGannLevelsBacktest(input) {
         tradeTarget: rules.tradeTarget === null ? "off" : `${rules.tradeTarget} ${mk.gold ? "price points" : "option points"}`,
         tradeSl: rules.tradeSl === null ? "off" : `${rules.tradeSl} ${mk.gold ? "price points" : "option points"}`,
         maxTrades: rules.maxTrades === null ? "no limit" : rules.maxTrades,
+        confirmation: rules.supertrend || rules.ema ? `${[rules.ema ? (rules.ema.mode === "single" ? `EMA ${rules.ema.period} (close above it)` : `EMA ${rules.ema.fast} above EMA ${rules.ema.slow}`) : null, rules.supertrend ? `Supertrend (${rules.supertrend.period}, ${rules.supertrend.factor}) up` : null].filter(Boolean).join(" and ")} on the ${rules.mode === "index" ? (mk.gold ? "gold" : "NIFTY") : "option's"} ${rules.timeframe}-min chart${rules.mode === "index" ? ", warmed up on the previous days" : ", from the day's first candle"}` : "off",
+        secondEntryAboveOpen: rules.secondEntryAboveOpen ? "a leg's later entries also need the candle to close above the chart's day open (index PE: below it)" : "off",
         rearm: "after an exit, a candle must close back at or below the bullish line (at or above the bearish line) first",
         ...limitParams(rules),
         tradeEnd: mk.tradeEnd,
@@ -532,7 +712,9 @@ export async function runGannLevelsBacktest(input) {
     };
   };
 
-  const run = await runDays(input, GannDaySim, "gann levels", { assemble });
+  // index mode with indicators: the NIFTY chart is warmed up on the previous days
+  const Sim = rules.mode === "index" && (rules.supertrend || rules.ema) ? class extends GannDaySim { static indexHistoryDays = HISTORY_DAYS; } : GannDaySim;
+  const run = await runDays(input, Sim, "gann levels", { assemble });
   const out = assemble(run);
   if (run.cancelled) out.cancelled = true;
   if (input.onUpdate) input.onUpdate({ result: out, progress: { done: run.doneDays, total: run.totalDays, date: null } });
